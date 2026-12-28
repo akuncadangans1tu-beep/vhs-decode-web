@@ -66,6 +66,7 @@ let worker = null;
 let workerJob = null;
 let workerBroken = false;   // set once the worker fails to start / crashes
 let workerGen = 0;          // bumped on terminate/cancel to invalidate waiters
+let workerJobSeq = 0;       // job ids echoed by the worker; stray results are ignored
 let workerReadyPromise = null;
 let workerReadyResolve = null;
 
@@ -95,7 +96,7 @@ function ensureWorker() {
   if (worker) return worker;
   if (workerBroken || typeof Worker === 'undefined') return null;
   try {
-    worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    worker = new Worker(new URL('./worker.js?v=2', import.meta.url), { type: 'module' });
   } catch (_) {
     workerBroken = true;
     return null;
@@ -112,9 +113,15 @@ function ensureWorker() {
       return;
     }
     if (!workerJob) return;
+    if (m.type === 'error') {
+      if (m.jobId !== workerJob.id) return; // error for some other (stale) job
+      const job = workerJob; workerJob = null;
+      job.reject(new Error(m.message));
+      return;
+    }
+    if (m.type !== workerJob.expect || m.jobId !== workerJob.id) return; // stray/foreign message
     const job = workerJob; workerJob = null;
-    if (m.type === 'error') job.reject(new Error(m.message));
-    else job.resolve(m);
+    job.resolve(m);
   };
   worker.onerror = (ev) => {
     killWorker((ev && ev.message) || 'worker crashed (possibly out of memory or failed to load)');
@@ -122,6 +129,9 @@ function ensureWorker() {
   if (typeof worker.addEventListener === 'function') {
     worker.addEventListener('messageerror', () => killWorker('worker message error'));
   }
+  // Handshake: ask the worker to confirm its imports loaded. Queued until
+  // the script runs, so it is safe to send immediately after construction.
+  try { worker.postMessage({ type: 'ping' }); } catch (_) { /* waitWorkerReady will time out */ }
   return worker;
 }
 
@@ -153,8 +163,12 @@ function workerCall(msg) {
     await waitWorkerReady();
     const w = ensureWorker();
     if (!w) throw workerFailureError('Web Worker unavailable');
+    const expect = msg.type === 'parse' ? 'parsed'
+      : (msg.type === 'decode' || msg.type === 'synth') ? 'decoded' : 'detected';
+    const id = ++workerJobSeq;
+    msg.jobId = id;
     return await new Promise((resolve, reject) => {
-      workerJob = { resolve, reject };
+      workerJob = { resolve, reject, expect, id };
       applyBusyCancelVisibility();
       try { w.postMessage(msg); }
       catch (e) { workerJob = null; reject(workerFailureError(e.message)); }
@@ -192,6 +206,9 @@ async function parseCapture(buf, isWav, rawRate) {
   if (workerAvailable()) {
     try {
       const m = await workerCall({ type: 'parse', buffer: buf, isWav, kind: 's16', sampleRate: rawRate });
+      if (!m.samples || !Number.isFinite(m.sampleRate) || m.sampleRate <= 0) {
+        throw new Error('worker returned an invalid parse result (app/worker version mismatch?) — please hard-refresh the page (Ctrl+Shift+R)');
+      }
       return { samples: new Float32Array(m.samples), sampleRate: m.sampleRate, channels: m.channels || 1 };
     } catch (e) {
       if (!e || !e.workerFailure) throw e;
@@ -208,10 +225,18 @@ async function parseCapture(buf, isWav, rawRate) {
 async function loadFile(file) {
   if (state.busy) { logLine('busy — wait for the current job to finish first', 'err'); return; }
   try {
+    if (/\.(mp3|m4a|aac|ogg|opus|flac|webm|wma)$/i.test(file.name)) {
+      logLine(`error loading ${file.name}: compressed audio files are not supported — ` +
+        `use an uncompressed WAV capture (PCM) or a raw s16 capture`, 'err');
+      return;
+    }
     const buf = await file.arrayBuffer();
     const isWav = /\.wav$/i.test(file.name);
     const rawRate = Number(els.fsOverride.value || 0) * 1e6 || 40e6;
     const parsed = await parseCapture(buf, isWav, rawRate);
+    if (!parsed.samples || !Number.isFinite(parsed.sampleRate) || parsed.sampleRate <= 0) {
+      throw new Error('could not determine the capture sample rate — for raw files set "Input rate override (MHz)"');
+    }
     state.samples = parsed.samples;
     state.sampleRate = parsed.sampleRate;
     state.fileName = file.name;
@@ -244,6 +269,9 @@ function decodeOpts() {
 }
 
 function reviveFields(ser) {
+  if (!Array.isArray(ser)) {
+    throw new Error('worker returned no fields (app/worker version mismatch?) — please hard-refresh the page (Ctrl+Shift+R)');
+  }
   return ser.map((f) => ({
     y: new Uint16Array(f.y), chroma: new Float32Array(f.chroma), rgb: new Uint8Array(f.rgb),
     width: f.width, height: f.height, meta: f.meta,
@@ -330,7 +358,7 @@ els.detectBtn.addEventListener('click', async () => {
           const { fields } = await decodeRF(state.samples, state.sampleRate, fmt, { maxFields: 1 });
           if (fields.length) { conf = fields[0].meta.syncConfidence; ml = fields[0].meta.meanlinelen; }
         } catch (e) {
-          if (e && /too low|trim|too large/i.test(e.message)) throw e;
+          if (e && /too low|trim|too large|unknown input sample rate/i.test(e.message)) throw e;
           /* treated as no lock */
         }
         results.push({ id, conf, ml, nominal: fmt.sys.linePeriodUs * 40 });

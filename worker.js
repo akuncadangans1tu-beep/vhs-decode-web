@@ -23,7 +23,7 @@ function detachable(arr) {
   return arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength);
 }
 
-async function runDecodeJob(samples, sampleRate, fmtId, opts, includeSynthSamples) {
+async function runDecodeJob(samples, sampleRate, fmtId, opts, includeSynthSamples, jobId) {
   const fmt = formatFromId(fmtId);
   const onProgress = (p) => self.postMessage({ type: 'progress', stage: p.stage, frac: p.frac, fields: p.fields });
   const { fields } = await decodeRF(samples, sampleRate, fmt, { ...opts, onProgress });
@@ -33,7 +33,7 @@ async function runDecodeJob(samples, sampleRate, fmtId, opts, includeSynthSample
     transfer.push(y, chroma, rgb);
     return { y, chroma, rgb, width: f.width, height: f.height, meta: f.meta };
   });
-  const msg = { type: 'decoded', fields: ser };
+  const msg = { type: 'decoded', fields: ser, jobId };
   if (includeSynthSamples) {
     msg.synthSamples = detachable(samples);
     transfer.push(msg.synthSamples);
@@ -43,6 +43,12 @@ async function runDecodeJob(samples, sampleRate, fmtId, opts, includeSynthSample
 
 self.onmessage = async (e) => {
   const msg = e.data;
+  // Handshake: only reply when asked. (Posting 'ready' spontaneously broke
+  // older app.js versions that resolve a job on the first non-progress
+  // message — during a cache-skew window they received {type:'ready'} as
+  // the job result. Ping/pong keeps every app/worker version combination
+  // safe: new app + old worker just times out and falls back.)
+  if (msg.type === 'ping') { self.postMessage({ type: 'ready' }); return; }
   try {
     if (msg.type === 'parse') {
       let samples, sampleRate, channels = 1;
@@ -54,17 +60,17 @@ self.onmessage = async (e) => {
         sampleRate = msg.sampleRate;
       }
       const buf = detachable(samples);
-      self.postMessage({ type: 'parsed', samples: buf, sampleRate, channels }, [buf]);
+      self.postMessage({ type: 'parsed', samples: buf, sampleRate, channels, jobId: msg.jobId }, [buf]);
     } else if (msg.type === 'decode') {
       const samples = new Float32Array(msg.samples);
-      await runDecodeJob(samples, msg.sampleRate, msg.fmtId, msg.opts || {}, false);
+      await runDecodeJob(samples, msg.sampleRate, msg.fmtId, msg.opts || {}, false, msg.jobId);
     } else if (msg.type === 'synth') {
       self.postMessage({ type: 'progress', stage: 'generating synthetic RF…', frac: 0 });
       const fmtS = formatFromId(msg.fmtId);
       const synth = generateSyntheticRF(fmtS, {
         fields: msg.fields, noise: msg.noise ?? 0.01, rate40: true,
       });
-      await runDecodeJob(synth.samples, 40e6, msg.fmtId, msg.opts || {}, true);
+      await runDecodeJob(synth.samples, 40e6, msg.fmtId, msg.opts || {}, true, msg.jobId);
     } else if (msg.type === 'detect') {
       const samples = new Float32Array(msg.samples);
       const results = [];
@@ -76,21 +82,16 @@ self.onmessage = async (e) => {
           if (fields.length) { conf = fields[0].meta.syncConfidence; ml = fields[0].meta.meanlinelen; }
         } catch (e) {
           // Sample-rate/size guard errors must reach the user verbatim.
-          if (/too low|trim|too large/i.test(e.message||'')) throw e;
+          if (/too low|trim|too large|unknown input sample rate/i.test(e.message||'')) throw e;
           /* other failures treated as no lock */
         }
         results.push({ id, conf, ml, nominal: fmt.sys.linePeriodUs * 40 });
       }
-      self.postMessage({ type: 'detected', results });
+      self.postMessage({ type: 'detected', results, jobId: msg.jobId });
     } else {
       self.postMessage({ type: 'error', message: `unknown worker message: ${msg.type}` });
     }
   } catch (err) {
-    self.postMessage({ type: 'error', message: String((err && err.message) || err) });
+    self.postMessage({ type: 'error', message: String((err && err.message) || err), jobId: msg.jobId });
   }
 };
-
-// Signal that imports loaded and the handler is registered. The main
-// thread waits for this (with a timeout) so a browser that cannot run
-// module workers falls back to the main thread instead of hanging.
-self.postMessage({ type: 'ready' });
