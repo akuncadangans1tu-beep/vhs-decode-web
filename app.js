@@ -12,7 +12,7 @@ const els = {
   fmtSelect: $('fmtSelect'), detectBtn: $('detectBtn'),
   fsOverride: $('fsOverride'), maxFields: $('maxFields'),
   yCombChk: $('yCombChk'), disCombChk: $('disCombChk'),
-  decodeBtn: $('decodeBtn'), cancelBtn: $('cancelBtn'), demoBtn: $('demoBtn'), demoFmt: $('demoFmt'), demoFields: $('demoFields'),
+  decodeBtn: $('decodeBtn'), cancelBtn: $('cancelBtn'), convertBtn: $('convertBtn'), demoBtn: $('demoBtn'), demoFmt: $('demoFmt'), demoFields: $('demoFields'),
   progressBar: $('progressBar'), stageText: $('stageText'),
   view: $('view'), playBtn: $('playBtn'), stepBackBtn: $('stepBackBtn'), stepFwdBtn: $('stepFwdBtn'),
   scrub: $('scrub'), posLabel: $('posLabel'), modeFrame: $('modeFrame'), modeField: $('modeField'),
@@ -58,6 +58,15 @@ function setBusy(b) {
   if (els.cancelBtn) els.cancelBtn.hidden = !(b && worker);
 }
 // (cancel visibility also refreshed by applyBusyCancelVisibility() calls)
+
+// The "Convert audio to synthetic tape" button is offered whenever the
+// loaded capture is ordinary audio-rate samples (not an RF capture).
+function updateConvertVisibility() {
+  if (!els.convertBtn) return;
+  const r = state.sampleRate;
+  els.convertBtn.hidden = !(state.samples && state.samples.length > 0 &&
+    Number.isFinite(r) && r >= 1000 && r < 10e6);
+}
 
 // ---------------------------------------------------------------- worker plumbing
 // Parsing, decoding and synthetic generation run in worker.js so the page
@@ -165,7 +174,7 @@ function workerCall(msg) {
     const w = ensureWorker();
     if (!w) throw workerFailureError('Web Worker unavailable');
     const expect = msg.type === 'parse' ? 'parsed'
-      : (msg.type === 'decode' || msg.type === 'synth') ? 'decoded' : 'detected';
+      : (msg.type === 'decode' || msg.type === 'synth' || msg.type === 'audiotape') ? 'decoded' : 'detected';
     const id = ++workerJobSeq;
     msg.jobId = id;
     return await new Promise((resolve, reject) => {
@@ -272,6 +281,7 @@ async function loadFile(file) {
       `${file.name} — ${parsed.samples.length.toLocaleString()} samples @ ${(parsed.sampleRate / 1e6).toFixed(3)} MHz`;
     els.decodeBtn.disabled = state.busy;
     if (parsed.sampleRate <= 192000) setAudioPreview(file); // ordinary audio: let the user listen to it
+    updateConvertVisibility();
     logLine(`loaded ${file.name}: ${parsed.samples.length.toLocaleString()} samples @ ${parsed.sampleRate} Hz` +
       (parsed.channels > 1 ? ` (${parsed.channels} channels — using channel 1)` : ''));
     if (parsed.sampleRate < 10e6) {
@@ -322,6 +332,7 @@ function acceptFields(fields, fmt, fmtId, t0) {
   logLine(`decoded ${fields.length} field(s) [${fmtId}] in ${dt}s`, 'ok');
   enableTransport();
   showCurrent();
+  updateConvertVisibility();
 }
 
 async function runDecode(samples, sampleRate, fmtId, label, extraOpts = {}) {
@@ -474,6 +485,71 @@ els.demoBtn.addEventListener('click', async () => {
     setBusy(false);
   }
 });
+
+// ---------------------------------------------------------------- audio -> tape conversion
+if (els.convertBtn) {
+  els.convertBtn.addEventListener('click', async () => {
+    if (!state.samples || state.busy) return;
+    const fmtId = els.fmtSelect.value;
+    const nFields = Math.max(2, parseInt(els.demoFields.value, 10) || 12);
+    const srcSamples = state.samples;
+    const srcRate = state.sampleRate;
+    const durSec = srcSamples.length / srcRate;
+    stopPlayback();
+    setBusy(true);
+    setStatus('converting audio');
+    setProgress(0, 'converting audio to synthetic tape…');
+    logLine(`converting audio (${durSec.toFixed(1)}s @ ${srcRate} Hz, ${srcSamples.length.toLocaleString()} samples) ` +
+      `to a synthetic ${fmtId} tape (${nFields} fields; the waveform is time-scaled to fit)…`);
+    const t0 = performance.now();
+    try {
+      const fmt = formatFromId(fmtId);
+      let fields, synthSamples;
+      let usedWorker = false;
+      if (workerAvailable()) {
+        try {
+          const opts = { ...decodeOpts(), maxFields: nFields };
+          delete opts.onProgress;
+          const m = await workerCall({
+            type: 'audiotape', samples: srcSamples.buffer, sampleRate: srcRate,
+            fmtId, fields: nFields + 2, opts,
+          });
+          fields = reviveFields(m.fields);
+          synthSamples = new Float32Array(m.synthSamples);
+          usedWorker = true;
+        } catch (e) {
+          if (!e || !e.workerFailure) throw e;
+          logLine(`worker unavailable (${e.message}) — converting on the main thread instead`, 'err');
+        }
+      }
+      if (!usedWorker) {
+        await new Promise((r) => setTimeout(r, 30));
+        const [{ generateSyntheticRF }, { makeAudioPicture }] = await Promise.all([
+          import('./src/synth.js'), import('./src/audio2tape.js'),
+        ]);
+        const { pictureFn } = makeAudioPicture(srcSamples, srcRate, fmt, nFields + 2);
+        const synth = generateSyntheticRF(fmt, { fields: nFields + 2, noise: 0.01, rate40: true, pictureFn });
+        synthSamples = synth.samples;
+        ({ fields } = await decodeRF(synthSamples, 40e6, fmt, { ...decodeOpts(), maxFields: nFields }));
+      }
+      state.samples = synthSamples;
+      state.sampleRate = 40e6;
+      state.fileName = 'converted-audio-tape.raw';
+      els.fileName.textContent =
+        `${state.fileName} — ${synthSamples.length.toLocaleString()} samples @ 40.000 MHz (converted from audio)`;
+      logLine(`conversion done: synthetic RF ready (${synthSamples.length.toLocaleString()} samples) — ` +
+        `the picture is your audio waveform; export works like any capture`, 'ok');
+      acceptFields(fields, fmt, fmtId, t0);
+    } catch (err) {
+      setStatus('idle');
+      setProgress(0, '');
+      if (err && err.message === 'cancelled') logLine('conversion cancelled');
+      else logLine(`convert failed: ${err.message}`, 'err');
+    } finally {
+      setBusy(false);
+    }
+  });
+}
 
 // ---------------------------------------------------------------- cropping
 // Frame-mode crop is in absolute frame-line coordinates; field-mode crop is

@@ -189,14 +189,19 @@ ok(elById('mFields').textContent === '2', `worker decode: 2 fields (got "${elByI
 
 // ---------- 3) low-rate WAV: friendly error, busy cleared, app still usable ----------
 {
-  const dv = new DataView(new ArrayBuffer(44));
+  // 0.5 s of 440 Hz sine at 44.1 kHz as int16 PCM
+  const nSamp = 22050;
+  const pcm = new Int16Array(nSamp);
+  for (let i = 0; i < nSamp; i++) pcm[i] = Math.round(20000 * Math.sin(2 * Math.PI * 440 * i / 44100));
+  const dv = new DataView(new ArrayBuffer(44 + nSamp * 2));
   const b = dv.buffer;
   const wstr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
-  wstr(0, 'RIFF'); dv.setUint32(4, 36, true); wstr(8, 'WAVE');
+  wstr(0, 'RIFF'); dv.setUint32(4, 36 + nSamp * 2, true); wstr(8, 'WAVE');
   wstr(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
   dv.setUint16(22, 1, true); dv.setUint32(24, 44100, true);
   dv.setUint32(28, 88200, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
-  wstr(36, 'data'); dv.setUint32(40, 0, true);
+  wstr(36, 'data'); dv.setUint32(40, nSamp * 2, true);
+  new Int16Array(b, 44).set(pcm);
   const lowFile = { name: 'song.wav', arrayBuffer: async () => b };
   const ev = { preventDefault: () => {}, dataTransfer: { files: [lowFile] } };
   const rs = dropHandlers.map((fn) => fn(ev)).filter(Boolean);
@@ -207,6 +212,17 @@ ok(elById('mFields').textContent === '2', `worker decode: 2 fields (got "${elByI
   ok(/too low/i.test(logText()), 'low-rate: friendly "too low" error logged');
   ok(elById('demoBtn').disabled === false, 'low-rate: busy cleared after error');
   ok(elById('audioPreview').src === 'blob:fake', 'low-rate wav: audio preview offered');
+  ok(elById('convertBtn').hidden === false, 'low-rate wav: convert button offered');
+
+  // convert the audio to a synthetic tape through the worker and decode it
+  elById('fmtSelect').value = 'PAL-VHS';
+  try {
+    await withTimeout(handlers.get(elById('convertBtn')).get('click')(), 120000, 'audio convert');
+  } catch (e) { fail(`audio convert: ${e.message}\n--- log ---\n${logText()}`); }
+  ok(/conversion done/i.test(logText()), 'convert: completion logged');
+  ok(elById('mFields').textContent === '4', `convert: 4 fields decoded (got "${elById('mFields').textContent}")`);
+  ok(elById('mStatus').textContent === 'ready', 'convert: status ready');
+  ok(elById('convertBtn').hidden === true, 'convert: button hidden again (state now 40 MHz RF)');
 }
 
 console.log('PASS: UI + worker integration');

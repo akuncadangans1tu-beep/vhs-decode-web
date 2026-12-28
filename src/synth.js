@@ -159,7 +159,11 @@ export function generateSyntheticRF(fmt, opts = {}) {
       if (isActive && tus >= act0 && tus <= act1) {
         const xFrac = (s - act0Samp) * actSampInv;
         let R, G, B;
-        if (vFrac > 0.82) {
+        if (opts.pictureFn) {
+          // Custom picture (e.g. audio-converted-to-tape): (fieldIndex,
+          // localLine, xFrac) -> [R,G,B] in 0..1. Replaces the color bars.
+          [R, G, B] = opts.pictureFn(a.fieldIndex || 0, localLine, xFrac);
+        } else if (vFrac > 0.82) {
           const g = Math.min(1, Math.max(0, xFrac));
           R = G = B = g;
         } else {
