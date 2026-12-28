@@ -11,7 +11,7 @@ const els = {
   fmtSelect: $('fmtSelect'), detectBtn: $('detectBtn'),
   fsOverride: $('fsOverride'), maxFields: $('maxFields'),
   yCombChk: $('yCombChk'), disCombChk: $('disCombChk'),
-  decodeBtn: $('decodeBtn'), demoBtn: $('demoBtn'), demoFmt: $('demoFmt'), demoFields: $('demoFields'),
+  decodeBtn: $('decodeBtn'), cancelBtn: $('cancelBtn'), demoBtn: $('demoBtn'), demoFmt: $('demoFmt'), demoFields: $('demoFields'),
   progressBar: $('progressBar'), stageText: $('stageText'),
   view: $('view'), playBtn: $('playBtn'), stepBackBtn: $('stepBackBtn'), stepFwdBtn: $('stepFwdBtn'),
   scrub: $('scrub'), posLabel: $('posLabel'), modeFrame: $('modeFrame'), modeField: $('modeField'),
@@ -54,12 +54,61 @@ function setBusy(b) {
   els.decodeBtn.disabled = b || !state.samples;
   els.demoBtn.disabled = b;
   els.detectBtn.disabled = b || !state.samples;
+  els.cancelBtn.hidden = !(b && worker);
 }
+// (cancel visibility also refreshed by applyBusyCancelVisibility() calls)
+
+// ---------------------------------------------------------------- worker plumbing
+// Parsing, decoding and synthetic generation run in worker.js so the page
+// stays responsive on long captures (direct main-thread fallback when the
+// Worker API is unavailable).
+let worker = null;
+let workerJob = null;
+function ensureWorker() {
+  if (worker) return worker;
+  if (typeof Worker === 'undefined') return null;
+  try {
+    worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  } catch (_) { return null; }
+  worker.onmessage = (e) => {
+    const m = e.data;
+    if (m.type === 'progress') {
+      setProgress(m.frac || 0, `${m.stage}${m.fields != null ? `… ${m.fields} field(s)` : '…'}`);
+      return;
+    }
+    if (!workerJob) return;
+    const job = workerJob; workerJob = null;
+    if (m.type === 'error') job.reject(new Error(m.message));
+    else job.resolve(m);
+  };
+  worker.onerror = (ev) => {
+    if (workerJob) {
+      const job = workerJob; workerJob = null;
+      job.reject(new Error(ev.message || 'worker crashed (possibly out of memory)'));
+    }
+  };
+  return worker;
+}
+function workerAvailable() { return !!ensureWorker(); }
+function workerCall(msg) {
+  return new Promise((resolve, reject) => {
+    const w = ensureWorker();
+    if (!w) { reject(new Error('Web Worker unavailable')); return; }
+    workerJob = { resolve, reject };
+    applyBusyCancelVisibility();
+    w.postMessage(msg);
+  });
+}
+els.cancelBtn.addEventListener('click', () => {
+  if (worker) { worker.terminate(); worker = null; }
+  if (workerJob) { const job = workerJob; workerJob = null; job.reject(new Error('cancelled')); }
+});
+function applyBusyCancelVisibility() { els.cancelBtn.hidden = !(state.busy && worker); }
 
 // ---------------------------------------------------------------- file intake
 els.dropzone.addEventListener('click', () => els.fileInput.click());
 els.fileInput.addEventListener('change', () => {
-  if (els.fileInput.files[0]) loadFile(els.fileInput.files[0]);
+  if (els.fileInput.files[0]) return loadFile(els.fileInput.files[0]);
 });
 for (const ev of ['dragenter', 'dragover']) {
   window.addEventListener(ev, (e) => { e.preventDefault(); els.dropzone.classList.add('over'); });
@@ -69,26 +118,40 @@ for (const ev of ['dragleave', 'drop']) {
 }
 window.addEventListener('drop', (e) => {
   const f = e.dataTransfer.files && e.dataTransfer.files[0];
-  if (f) loadFile(f);
+  if (f) return loadFile(f);
 });
 
+async function parseCapture(buf, isWav, rawRate) {
+  if (workerAvailable()) {
+    const m = await workerCall({ type: 'parse', buffer: buf, isWav, kind: 's16', sampleRate: rawRate });
+    return { samples: new Float32Array(m.samples), sampleRate: m.sampleRate, channels: m.channels || 1 };
+  }
+  if (isWav) {
+    const p = parseWav(buf);
+    return { samples: p.samples, sampleRate: p.sampleRate, channels: p.channels || 1 };
+  }
+  return { samples: parseRaw(buf, 's16'), sampleRate: rawRate, channels: 1 };
+}
+
 async function loadFile(file) {
+  if (state.busy) { logLine('busy — wait for the current job to finish first', 'err'); return; }
   try {
     const buf = await file.arrayBuffer();
     const isWav = /\.wav$/i.test(file.name);
-    if (isWav) {
-      const parsed = parseWav(buf);
-      state.samples = parsed.samples;
-      state.sampleRate = parsed.sampleRate;
-    } else {
-      state.samples = parseRaw(buf, 's16');
-      state.sampleRate = Number(els.fsOverride.value || 0) * 1e6 || 40e6;
-    }
+    const rawRate = Number(els.fsOverride.value || 0) * 1e6 || 40e6;
+    const parsed = await parseCapture(buf, isWav, rawRate);
+    state.samples = parsed.samples;
+    state.sampleRate = parsed.sampleRate;
     state.fileName = file.name;
     els.fileName.textContent =
-      `${file.name} — ${state.samples.length.toLocaleString()} samples @ ${(state.sampleRate / 1e6).toFixed(3)} MHz`;
+      `${file.name} — ${parsed.samples.length.toLocaleString()} samples @ ${(parsed.sampleRate / 1e6).toFixed(3)} MHz`;
     els.decodeBtn.disabled = state.busy;
-    logLine(`loaded ${file.name}: ${state.samples.length.toLocaleString()} samples @ ${state.sampleRate} Hz`);
+    logLine(`loaded ${file.name}: ${parsed.samples.length.toLocaleString()} samples @ ${parsed.sampleRate} Hz` +
+      (parsed.channels > 1 ? ` (${parsed.channels} channels — using channel 1)` : ''));
+    if (parsed.sampleRate < 10e6) {
+      logLine(`warning: ${(parsed.sampleRate / 1e6).toFixed(3)} MHz is below the ~10 MHz minimum for VHS RF captures — ` +
+        `decode will refuse unless this is a regular audio file (which cannot contain the RF signal).`, 'err');
+    }
   } catch (err) {
     logLine(`error loading ${file.name}: ${err.message}`, 'err');
   }
@@ -108,6 +171,28 @@ function decodeOpts() {
   return opts;
 }
 
+function reviveFields(ser) {
+  return ser.map((f) => ({
+    y: new Uint16Array(f.y), chroma: new Float32Array(f.chroma), rgb: new Uint8Array(f.rgb),
+    width: f.width, height: f.height, meta: f.meta,
+  }));
+}
+
+function acceptFields(fields, fmt, fmtId, t0) {
+  const dt = ((performance.now() - t0) / 1000).toFixed(1);
+  if (!fields.length) throw new Error('no fields locked — check format / input sample rate');
+  state.fields = fields;
+  state.fmt = fmt;
+  state.pos = 0;
+  fieldCropCache.clear();
+  computeFrameCrop();
+  setProgress(1, `done: ${fields.length} field(s) in ${dt}s`);
+  setStatus('ready');
+  logLine(`decoded ${fields.length} field(s) [${fmtId}] in ${dt}s`, 'ok');
+  enableTransport();
+  showCurrent();
+}
+
 async function runDecode(samples, sampleRate, fmtId, label, extraOpts = {}) {
   setBusy(true);
   stopPlayback();
@@ -116,23 +201,21 @@ async function runDecode(samples, sampleRate, fmtId, label, extraOpts = {}) {
   const t0 = performance.now();
   try {
     const fmt = formatFromId(fmtId);
-    const { fields } = await decodeRF(samples, sampleRate, fmt, { ...decodeOpts(), ...extraOpts });
-    const dt = ((performance.now() - t0) / 1000).toFixed(1);
-    if (!fields.length) throw new Error('no fields locked — check format / input sample rate');
-    state.fields = fields;
-    state.fmt = fmt;
-    state.pos = 0;
-    fieldCropCache.clear();
-    computeFrameCrop();
-    setProgress(1, `done: ${fields.length} field(s) in ${dt}s`);
-    setStatus('ready');
-    logLine(`decoded ${fields.length} field(s) [${fmtId}] in ${dt}s`, 'ok');
-    enableTransport();
-    showCurrent();
+    let fields;
+    if (workerAvailable()) {
+      const opts = { ...decodeOpts(), ...extraOpts };
+      delete opts.onProgress;
+      const m = await workerCall({ type: 'decode', samples: samples.buffer, sampleRate, fmtId, opts });
+      fields = reviveFields(m.fields);
+    } else {
+      ({ fields } = await decodeRF(samples, sampleRate, fmt, { ...decodeOpts(), ...extraOpts }));
+    }
+    acceptFields(fields, fmt, fmtId, t0);
   } catch (err) {
-    setStatus('error');
+    setStatus('idle');
     setProgress(0, '');
-    logLine(`decode failed: ${err.message}`, 'err');
+    if (err && err.message === 'cancelled') logLine('decode cancelled');
+    else logLine(`decode failed: ${err.message}`, 'err');
   } finally {
     setBusy(false);
   }
@@ -148,61 +231,91 @@ els.detectBtn.addEventListener('click', async () => {
   setStatus('detecting format');
   logLine('auto-detect: trying PAL VHS and NTSC VHS lock…');
   try {
-    const results = [];
-    for (const id of ['PAL-VHS', 'NTSC-VHS']) {
-      const fmt = formatFromId(id);
-      const { fields } = await decodeRF(state.samples, state.sampleRate, fmt, { maxFields: 1 });
-      const conf = fields.length ? fields[0].meta.syncConfidence : -1;
-      // A wrong-system lock can still report high vblank confidence, but its
-      // measured mean line length matches the *other* system's line period
-      // (~0.7% off). Penalize line-length mismatch heavily.
-      const nominal = fmt.sys.linePeriodUs * 40; // samples @ 40 MHz
-      const ml = fields.length ? fields[0].meta.meanlinelen : NaN;
-      const relErr = Number.isFinite(ml) ? Math.abs(ml - nominal) / nominal : 1;
-      const score = conf - relErr * 20000;
-      results.push({ id, conf, score });
-      logLine(`  ${id}: ${fields.length ? `locked, confidence ${conf.toFixed(1)}, meanlinelen ${ml.toFixed(1)} (nominal ${nominal.toFixed(1)})` : 'no lock'}`);
-    }
-    results.sort((a, b) => b.score - a.score);
-    if (results[0].score > 0) {
-      els.fmtSelect.value = results[0].id;
-      logLine(`detected format: ${results[0].id}`, 'ok');
-      setStatus('format detected');
+    let results;
+    if (workerAvailable()) {
+      const m = await workerCall({ type: 'detect', samples: state.samples.buffer, sampleRate: state.sampleRate });
+      results = m.results;
     } else {
-      logLine('auto-detect failed: neither PAL nor NTSC locked', 'err');
-      setStatus('idle');
+      results = [];
+      for (const id of ['PAL-VHS', 'NTSC-VHS']) {
+        const fmt = formatFromId(id);
+        let conf = -1, ml = NaN;
+        try {
+          const { fields } = await decodeRF(state.samples, state.sampleRate, fmt, { maxFields: 1 });
+          if (fields.length) { conf = fields[0].meta.syncConfidence; ml = fields[0].meta.meanlinelen; }
+        } catch (e) {
+          if (e && /too low|trim|too large/i.test(e.message)) throw e;
+          /* treated as no lock */
+        }
+        results.push({ id, conf, ml, nominal: fmt.sys.linePeriodUs * 40 });
+      }
     }
+    pickDetected(results);
   } catch (err) {
-    logLine(`auto-detect failed: ${err.message}`, 'err');
+    if (err && err.message === 'cancelled') logLine('auto-detect cancelled');
+    else logLine(`auto-detect failed: ${err.message}`, 'err');
     setStatus('idle');
   } finally {
     setBusy(false);
   }
 });
 
+function pickDetected(results) {
+  for (const r of results) {
+    const relErr = Number.isFinite(r.ml) ? Math.abs(r.ml - r.nominal) / r.nominal : 1;
+    r.score = r.conf - relErr * 20000;
+    logLine(`  ${r.id}: ${r.conf >= 0 ? `locked, confidence ${r.conf.toFixed(1)}, meanlinelen ${r.ml.toFixed(1)} (nominal ${r.nominal.toFixed(1)})` : 'no lock'}`);
+  }
+  results.sort((a, b) => b.score - a.score);
+  if (results[0] && results[0].score > 0) {
+    els.fmtSelect.value = results[0].id;
+    logLine(`detected format: ${results[0].id}`, 'ok');
+    setStatus('format detected');
+  } else {
+    logLine('auto-detect failed: neither PAL nor NTSC locked', 'err');
+    setStatus('idle');
+  }
+}
+
 els.demoBtn.addEventListener('click', async () => {
   const fmtId = els.demoFmt.value;
-  const nFields = Math.max(2, parseInt(els.demoFields.value, 10) || 50);
+  const nFields = Math.max(2, parseInt(els.demoFields.value, 10) || 30);
   stopPlayback();
   setBusy(true);
   setStatus('generating demo tape');
   setProgress(0, 'generating synthetic RF…');
   logLine(`generating synthetic ${fmtId} RF (${nFields} fields)…`);
-  // let the UI paint before the synchronous synthesis
-  await new Promise((r) => setTimeout(r, 30));
+  const t0 = performance.now();
   try {
-    const fmt = formatFromId(fmtId);
     els.fmtSelect.value = fmtId;
-    // generate two spare fields: the decoder needs trailing lines after a
-    // field to lock it, so the final generated field may be dropped at EOF
-    const synth = generateSyntheticRF(fmt, { fields: nFields + 2, noise: 0.01 });
-    state.samples = synth.samples;
+    const fmt = formatFromId(fmtId);
+    let fields, synthSamples;
+    if (workerAvailable()) {
+      const opts = { ...decodeOpts(), maxFields: nFields };
+      delete opts.onProgress;
+      const m = await workerCall({ type: 'synth', fmtId, fields: nFields + 2, noise: 0.01, opts });
+      fields = reviveFields(m.fields);
+      synthSamples = new Float32Array(m.synthSamples);
+    } else {
+      // fallback (no Worker): generation is synchronous — yield once so the
+      // status text paints first, and use the fast rate40 synth path
+      await new Promise((r) => setTimeout(r, 30));
+      const synth = generateSyntheticRF(fmt, { fields: nFields + 2, noise: 0.01, rate40: true });
+      synthSamples = synth.samples;
+      ({ fields } = await decodeRF(synthSamples, 40e6, fmt, { ...decodeOpts(), maxFields: nFields }));
+    }
+    state.samples = synthSamples;
     state.sampleRate = 40e6;
     state.fileName = `synthetic-${fmtId.toLowerCase()}.raw`;
     els.fileName.textContent =
-      `${state.fileName} — ${synth.samples.length.toLocaleString()} samples @ 40.000 MHz (synthetic)`;
-    logLine(`synthetic RF ready: ${synth.samples.length.toLocaleString()} samples`);
-    await runDecode(synth.samples, 40e6, fmtId, 'synthetic tape', { maxFields: nFields });
+      `${state.fileName} — ${synthSamples.length.toLocaleString()} samples @ 40.000 MHz (synthetic)`;
+    logLine(`synthetic RF ready: ${synthSamples.length.toLocaleString()} samples`);
+    acceptFields(fields, fmt, fmtId, t0);
+  } catch (err) {
+    setStatus('idle');
+    setProgress(0, '');
+    if (err && err.message === 'cancelled') logLine('generation/decode cancelled');
+    else logLine(`demo failed: ${err.message}`, 'err');
   } finally {
     setBusy(false);
   }
