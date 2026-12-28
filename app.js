@@ -247,7 +247,9 @@ async function loadFile(file) {
       (parsed.channels > 1 ? ` (${parsed.channels} channels — using channel 1)` : ''));
     if (parsed.sampleRate < 10e6) {
       logLine(`warning: ${(parsed.sampleRate / 1e6).toFixed(3)} MHz is below the ~10 MHz minimum for VHS RF captures — ` +
-        `decode will refuse unless this is a regular audio file (which cannot contain the RF signal).`, 'err');
+        `this looks like a regular audio file, which cannot contain the ~4 MHz FM carrier a VHS RF capture records. ` +
+        `Decode will refuse it. Use a real RF capture (.wav/.raw at 10-40 MHz from a capture device), ` +
+        `or press "Generate synthetic RF & decode" below to see the decoder work.`, 'err');
     }
   } catch (err) {
     logLine(`error loading ${file.name}: ${err.message}`, 'err');

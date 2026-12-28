@@ -82,8 +82,9 @@
   <section class="col">
     <h2>RF source</h2>
     <div class="dropzone" id="dropzone">
-      Drop a capture here or click to browse<br>
-      <span class="hint">.wav (PCM/float) or raw int16le · sample rate is auto-detected</span>
+      Drop an RF capture here or click to browse<br>
+      <span class="hint">.wav (PCM/float) or raw int16le, sampled at &ge;10 MHz (40 MHz typical) from a VHS capture device.<br>
+      Regular music/video audio (44.1/48 kHz) cannot contain the RF signal and will be refused.</span>
       <div class="fname" id="fileName"></div>
     </div>
     <input type="file" id="fileInput" accept=".wav,.raw,.bin,.s16,.u16" hidden>
