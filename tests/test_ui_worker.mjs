@@ -79,6 +79,14 @@ globalThis.self = {
   postMessage(msg, transfer) { parentPort.postMessage(msg, transfer); },
 };
 await import(${JSON.stringify(href)});
+// STRAY_MESSAGES=1 simulates a version-skewed worker that blurts foreign
+// messages (ready/decoded-with-undefined/bogus) before any job exists.
+// The app must ignore them and complete the demo normally.
+if (process.env.STRAY_MESSAGES) {
+  parentPort.postMessage({ type: 'ready' });
+  parentPort.postMessage({ type: 'decoded', fields: undefined });
+  parentPort.postMessage({ type: 'bogus' });
+}
 `;
 class FakeWorker {
   constructor(url, opts) {
