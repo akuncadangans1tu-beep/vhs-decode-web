@@ -13,9 +13,12 @@ python3 -m http.server 8000 --bind 0.0.0.0
 # → http://localhost:8000/
 ```
 
-- **Decode capture**: drop a `.wav` (PCM/float RF capture, any sample rate —
-  it is resampled to 40 MHz internally) or raw int16le file, pick the tape
-  format (or use *Auto-detect format*), and press **Decode capture**.
+- **Decode capture**: drop an RF capture — `.wav` (PCM/float) or raw
+  int16le sampled at >= 10 MHz (40 MHz typical; it is resampled to 40 MHz
+  internally) — pick the tape format (or use *Auto-detect format*), and
+  press **Decode capture**. Regular audio files (44.1/48 kHz music, video
+  soundtracks) cannot contain the ~4 MHz FM carrier and are refused with an
+  explanatory message; compressed audio (.mp3/.m4a/...) is not supported.
 - **No capture handy?** *Generate synthetic RF & decode* synthesizes a
   color-bars VHS RF waveform (FM-modulated at 40 MHz) and decodes it through
   the same pipeline.
