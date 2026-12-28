@@ -64,6 +64,10 @@ Notes on deliberate deviations from upstream (all documented in-code):
 ```sh
 node tests/test_decode.mjs PAL-VHS     # also: NTSC-VHS, PAL-SVHS, NTSC-SVHS
 node tests/test_ui.mjs                 # headless DOM-shim UI integration test
+node tests/test_ui_worker.mjs          # UI + real Worker path (env: BROKEN_WORKER=1 / MISSING_CANCEL=1 / STRAY_MESSAGES=1)
+node tests/test_worker.mjs             # worker protocol end-to-end
+node tests/test_rates_wav.mjs          # sample-rate policy + WAV variants
+node tests/test_fft_packed.mjs         # packed real-FFT equivalence vs plain FFT
 node tests/debug_fft.mjs               # FFT/filter sanity checks
 ```
 

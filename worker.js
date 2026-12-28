@@ -15,7 +15,9 @@
 // keeps its copies; outputs produced here are transferred back zero-copy.
 
 import { parseWav, parseRaw, decodeRF, formatFromId } from './src/decoder.js';
-import { generateSyntheticRF } from './src/synth.js';
+// synth.js is imported lazily in the 'synth' branch below: it is only needed
+// for demo generation, and skipping it speeds worker startup (relevant on
+// slow laptops / when the ready-ping times out).
 
 function detachable(arr) {
   // Returns a transferable ArrayBuffer holding exactly arr's bytes.
@@ -66,6 +68,7 @@ self.onmessage = async (e) => {
       await runDecodeJob(samples, msg.sampleRate, msg.fmtId, msg.opts || {}, false, msg.jobId);
     } else if (msg.type === 'synth') {
       self.postMessage({ type: 'progress', stage: 'generating synthetic RF…', frac: 0 });
+      const { generateSyntheticRF } = await import('./src/synth.js');
       const fmtS = formatFromId(msg.fmtId);
       const synth = generateSyntheticRF(fmtS, {
         fields: msg.fields, noise: msg.noise ?? 0.01, rate40: true,
