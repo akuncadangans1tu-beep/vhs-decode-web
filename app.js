@@ -1,0 +1,495 @@
+// Browser UI for the JS VHS decoder (src/).
+import {
+  parseWav, parseRaw, decodeRF, formatFromId, fieldToTBCBytes, fieldToChromaBytes,
+} from './src/decoder.js';
+import { FORMAT_LIST } from './src/formats.js';
+import { generateSyntheticRF } from './src/synth.js';
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  dropzone: $('dropzone'), fileInput: $('fileInput'), fileName: $('fileName'),
+  fmtSelect: $('fmtSelect'), detectBtn: $('detectBtn'),
+  fsOverride: $('fsOverride'), maxFields: $('maxFields'),
+  yCombChk: $('yCombChk'), disCombChk: $('disCombChk'),
+  decodeBtn: $('decodeBtn'), demoBtn: $('demoBtn'), demoFmt: $('demoFmt'), demoFields: $('demoFields'),
+  progressBar: $('progressBar'), stageText: $('stageText'),
+  view: $('view'), playBtn: $('playBtn'), stepBackBtn: $('stepBackBtn'), stepFwdBtn: $('stepFwdBtn'),
+  scrub: $('scrub'), posLabel: $('posLabel'), modeFrame: $('modeFrame'), modeField: $('modeField'),
+  fullHeightChk: $('fullHeightChk'), log: $('log'),
+  mStatus: $('mStatus'), mFields: $('mFields'), mIndex: $('mIndex'), mFirst: $('mFirst'),
+  mLineOff: $('mLineOff'), mConf: $('mConf'), mLineLen: $('mLineLen'), mIre0: $('mIre0'),
+  mHzIre: $('mHzIre'), mOffset: $('mOffset'), mSize: $('mSize'),
+  expTbcBtn: $('expTbcBtn'), expChromaBtn: $('expChromaBtn'), expPngBtn: $('expPngBtn'),
+};
+
+const viewCtx = els.view.getContext('2d');
+const offCanvas = document.createElement('canvas');
+const offCtx = offCanvas.getContext('2d');
+
+const state = {
+  samples: null, sampleRate: 0, fileName: '',
+  fields: [], fmt: null,
+  mode: 'frame',          // 'frame' | 'field'
+  pos: 0,                 // frame index in frame mode, field index in field mode
+  playing: false, raf: 0, lastTs: 0,
+  crop: null,             // {x0,y0,x1,y1} in field pixels
+  busy: false,
+};
+
+function logLine(msg, cls = '') {
+  const div = document.createElement('div');
+  if (cls) div.className = cls;
+  div.textContent = msg;
+  els.log.appendChild(div);
+  els.log.scrollTop = els.log.scrollHeight;
+}
+
+function setStatus(s) { els.mStatus.textContent = s; }
+function setProgress(frac, text) {
+  els.progressBar.style.width = `${Math.round((frac || 0) * 100)}%`;
+  if (text) els.stageText.textContent = text;
+}
+function setBusy(b) {
+  state.busy = b;
+  els.decodeBtn.disabled = b || !state.samples;
+  els.demoBtn.disabled = b;
+  els.detectBtn.disabled = b || !state.samples;
+}
+
+// ---------------------------------------------------------------- file intake
+els.dropzone.addEventListener('click', () => els.fileInput.click());
+els.fileInput.addEventListener('change', () => {
+  if (els.fileInput.files[0]) loadFile(els.fileInput.files[0]);
+});
+for (const ev of ['dragenter', 'dragover']) {
+  window.addEventListener(ev, (e) => { e.preventDefault(); els.dropzone.classList.add('over'); });
+}
+for (const ev of ['dragleave', 'drop']) {
+  window.addEventListener(ev, (e) => { e.preventDefault(); els.dropzone.classList.remove('over'); });
+}
+window.addEventListener('drop', (e) => {
+  const f = e.dataTransfer.files && e.dataTransfer.files[0];
+  if (f) loadFile(f);
+});
+
+async function loadFile(file) {
+  try {
+    const buf = await file.arrayBuffer();
+    const isWav = /\.wav$/i.test(file.name);
+    if (isWav) {
+      const parsed = parseWav(buf);
+      state.samples = parsed.samples;
+      state.sampleRate = parsed.sampleRate;
+    } else {
+      state.samples = parseRaw(buf, 's16');
+      state.sampleRate = Number(els.fsOverride.value || 0) * 1e6 || 40e6;
+    }
+    state.fileName = file.name;
+    els.fileName.textContent =
+      `${file.name} — ${state.samples.length.toLocaleString()} samples @ ${(state.sampleRate / 1e6).toFixed(3)} MHz`;
+    els.decodeBtn.disabled = state.busy;
+    logLine(`loaded ${file.name}: ${state.samples.length.toLocaleString()} samples @ ${state.sampleRate} Hz`);
+  } catch (err) {
+    logLine(`error loading ${file.name}: ${err.message}`, 'err');
+  }
+}
+
+// ---------------------------------------------------------------- decode
+function decodeOpts() {
+  const maxFields = parseInt(els.maxFields.value, 10) || 0;
+  const opts = {
+    yComb: els.yCombChk.checked ? 1 : 0,
+    disableComb: els.disCombChk.checked,
+    onProgress: (p) => setProgress(p.frac, `${p.stage}… ${p.fields ?? 0} field(s)`),
+  };
+  if (maxFields > 0) opts.maxFields = maxFields;
+  const fsOv = parseFloat(els.fsOverride.value);
+  if (fsOv > 0) opts.inputFreqMHz = fsOv;
+  return opts;
+}
+
+async function runDecode(samples, sampleRate, fmtId, label, extraOpts = {}) {
+  setBusy(true);
+  stopPlayback();
+  setStatus('decoding');
+  setProgress(0, `decoding ${label}…`);
+  const t0 = performance.now();
+  try {
+    const fmt = formatFromId(fmtId);
+    const { fields } = await decodeRF(samples, sampleRate, fmt, { ...decodeOpts(), ...extraOpts });
+    const dt = ((performance.now() - t0) / 1000).toFixed(1);
+    if (!fields.length) throw new Error('no fields locked — check format / input sample rate');
+    state.fields = fields;
+    state.fmt = fmt;
+    state.pos = 0;
+    fieldCropCache.clear();
+    computeFrameCrop();
+    setProgress(1, `done: ${fields.length} field(s) in ${dt}s`);
+    setStatus('ready');
+    logLine(`decoded ${fields.length} field(s) [${fmtId}] in ${dt}s`, 'ok');
+    enableTransport();
+    showCurrent();
+  } catch (err) {
+    setStatus('error');
+    setProgress(0, '');
+    logLine(`decode failed: ${err.message}`, 'err');
+  } finally {
+    setBusy(false);
+  }
+}
+
+els.decodeBtn.addEventListener('click', () => {
+  if (state.samples) return runDecode(state.samples, state.sampleRate, els.fmtSelect.value, state.fileName || 'capture');
+});
+
+els.detectBtn.addEventListener('click', async () => {
+  if (!state.samples || state.busy) return;
+  setBusy(true);
+  setStatus('detecting format');
+  logLine('auto-detect: trying PAL VHS and NTSC VHS lock…');
+  try {
+    const results = [];
+    for (const id of ['PAL-VHS', 'NTSC-VHS']) {
+      const fmt = formatFromId(id);
+      const { fields } = await decodeRF(state.samples, state.sampleRate, fmt, { maxFields: 1 });
+      const conf = fields.length ? fields[0].meta.syncConfidence : -1;
+      // A wrong-system lock can still report high vblank confidence, but its
+      // measured mean line length matches the *other* system's line period
+      // (~0.7% off). Penalize line-length mismatch heavily.
+      const nominal = fmt.sys.linePeriodUs * 40; // samples @ 40 MHz
+      const ml = fields.length ? fields[0].meta.meanlinelen : NaN;
+      const relErr = Number.isFinite(ml) ? Math.abs(ml - nominal) / nominal : 1;
+      const score = conf - relErr * 20000;
+      results.push({ id, conf, score });
+      logLine(`  ${id}: ${fields.length ? `locked, confidence ${conf.toFixed(1)}, meanlinelen ${ml.toFixed(1)} (nominal ${nominal.toFixed(1)})` : 'no lock'}`);
+    }
+    results.sort((a, b) => b.score - a.score);
+    if (results[0].score > 0) {
+      els.fmtSelect.value = results[0].id;
+      logLine(`detected format: ${results[0].id}`, 'ok');
+      setStatus('format detected');
+    } else {
+      logLine('auto-detect failed: neither PAL nor NTSC locked', 'err');
+      setStatus('idle');
+    }
+  } catch (err) {
+    logLine(`auto-detect failed: ${err.message}`, 'err');
+    setStatus('idle');
+  } finally {
+    setBusy(false);
+  }
+});
+
+els.demoBtn.addEventListener('click', async () => {
+  const fmtId = els.demoFmt.value;
+  const nFields = Math.max(2, parseInt(els.demoFields.value, 10) || 50);
+  stopPlayback();
+  setBusy(true);
+  setStatus('generating demo tape');
+  setProgress(0, 'generating synthetic RF…');
+  logLine(`generating synthetic ${fmtId} RF (${nFields} fields)…`);
+  // let the UI paint before the synchronous synthesis
+  await new Promise((r) => setTimeout(r, 30));
+  try {
+    const fmt = formatFromId(fmtId);
+    els.fmtSelect.value = fmtId;
+    // generate two spare fields: the decoder needs trailing lines after a
+    // field to lock it, so the final generated field may be dropped at EOF
+    const synth = generateSyntheticRF(fmt, { fields: nFields + 2, noise: 0.01 });
+    state.samples = synth.samples;
+    state.sampleRate = 40e6;
+    state.fileName = `synthetic-${fmtId.toLowerCase()}.raw`;
+    els.fileName.textContent =
+      `${state.fileName} — ${synth.samples.length.toLocaleString()} samples @ 40.000 MHz (synthetic)`;
+    logLine(`synthetic RF ready: ${synth.samples.length.toLocaleString()} samples`);
+    await runDecode(synth.samples, 40e6, fmtId, 'synthetic tape', { maxFields: nFields });
+  } finally {
+    setBusy(false);
+  }
+});
+
+// ---------------------------------------------------------------- cropping
+// Frame-mode crop is in absolute frame-line coordinates; field-mode crop is
+// in retained-line coordinates. Both use picture-activity detection unless
+// "Full height" is checked.
+function frameRowOf(field, l) {
+  // spatial frame row (0-indexed): fields interleave — first-field lines on
+  // even rows, second-field lines on odd rows
+  const n = l + field.meta.lineoffset; // 0-indexed line within the field
+  return field.meta.isFirstField ? 2 * n : 2 * n + 1;
+}
+
+function activityCropY(yAt, width, height, x0, x1) {
+  const act = new Float64Array(height);
+  let maxAct = 0;
+  const step = 7;
+  const n = Math.max(1, Math.ceil((x1 - x0) / step));
+  for (let y = 0; y < height; y++) {
+    let mean = 0;
+    for (let x = x0; x < x1; x += step) mean += yAt(y, x);
+    mean /= n;
+    let va = 0;
+    for (let x = x0; x < x1; x += step) { const d = yAt(y, x) - mean; va += d * d; }
+    const sd = Math.sqrt(va / n);
+    act[y] = sd;
+    if (sd > maxAct) maxAct = sd;
+  }
+  const thr = Math.max(300, maxAct * 0.30);
+  let first = -1, last = -1;
+  for (let y = 0; y < height; y++) {
+    if (act[y] > thr) { if (first < 0) first = y; last = y; }
+  }
+  if (first < 0) return [0, height];
+  return [Math.max(0, first - 1), Math.min(height, last + 2)];
+}
+
+function activeXRange(field) {
+  const sys = state.fmt.sys;
+  return [
+    Math.max(0, Math.floor(sys.activeVideoUS[0] * sys.outfreqMhz)),
+    Math.min(field.width, Math.ceil(sys.activeVideoUS[1] * sys.outfreqMhz)),
+  ];
+}
+
+function computeFrameCrop() {
+  const sys = state.fmt.sys;
+  const f0 = state.fields[0];
+  const [x0, x1] = activeXRange(f0);
+  const FH = sys.frameLines;
+  const yFrame = new Uint16Array(f0.width * FH);
+  const place = (field) => {
+    for (let l = 0; l < field.height; l++) {
+      const r = frameRowOf(field, l);
+      if (r >= 0 && r < FH) yFrame.set(field.y.subarray(l * field.width, (l + 1) * field.width), r * field.width);
+    }
+  };
+  place(f0);
+  if (state.fields[1]) place(state.fields[1]);
+  const [y0, y1] = activityCropY((y, x) => yFrame[y * f0.width + x], f0.width, FH, x0, x1);
+  state.frameCrop = { x0, y0, x1, y1 };
+}
+
+const fieldCropCache = new Map();
+function fieldCropFor(field) {
+  const key = field.meta.index;
+  if (fieldCropCache.has(key)) return fieldCropCache.get(key);
+  const [x0, x1] = activeXRange(field);
+  const [y0, y1] = activityCropY((y, x) => field.y[y * field.width + x], field.width, field.height, x0, x1);
+  const crop = { x0, y0, x1, y1 };
+  fieldCropCache.set(key, crop);
+  return crop;
+}
+
+function getCurrentCrop(field) {
+  if (els.fullHeightChk.checked) {
+    if (state.mode === 'field') return { x0: 0, y0: 0, x1: field.width, y1: field.height };
+    const [x0, x1] = activeXRange(field);
+    return { x0, y0: 0, x1, y1: state.fmt.sys.frameLines };
+  }
+  return state.mode === 'field' ? fieldCropFor(field) : state.frameCrop;
+}
+
+// ---------------------------------------------------------------- playback
+function numFrames() { return Math.ceil(state.fields.length / 2); }
+function maxPos() { return state.mode === 'field' ? state.fields.length - 1 : numFrames() - 1; }
+function fps() { return state.fmt && state.fmt.system === 'PAL' ? 25 : 30000 / 1001; }
+
+function enableTransport() {
+  const has = state.fields.length > 0;
+  els.playBtn.disabled = !has;
+  els.stepBackBtn.disabled = !has;
+  els.stepFwdBtn.disabled = !has;
+  els.scrub.disabled = !has;
+  els.scrub.max = Math.max(0, maxPos());
+  els.expTbcBtn.disabled = !has;
+  els.expChromaBtn.disabled = !has;
+  els.expPngBtn.disabled = !has;
+  els.mFields.textContent = String(state.fields.length);
+}
+
+function clampPos() {
+  state.pos = Math.max(0, Math.min(maxPos(), state.pos));
+  els.scrub.value = state.pos;
+}
+
+function drawFieldFull(field) {
+  const w = field.width, h = field.height;
+  if (offCanvas.width !== w || offCanvas.height !== h) {
+    offCanvas.width = w; offCanvas.height = h;
+  }
+  const img = offCtx.createImageData(w, h);
+  img.data.set(field.rgb.subarray(0, w * h * 4));
+  offCtx.putImageData(img, 0, 0);
+}
+
+function drawFrame(f1, f2) {
+  const sys = state.fmt.sys;
+  const W = f1.width, FH = sys.frameLines;
+  if (offCanvas.width !== W || offCanvas.height !== FH) {
+    offCanvas.width = W; offCanvas.height = FH;
+  }
+  const img = offCtx.createImageData(W, FH);
+  const place = (field) => {
+    if (!field) return;
+    for (let l = 0; l < field.height; l++) {
+      const r = frameRowOf(field, l);
+      if (r >= 0 && r < FH) img.data.set(field.rgb.subarray(l * W * 4, (l + 1) * W * 4), r * W * 4);
+    }
+  };
+  place(f1);
+  place(f2);
+  offCtx.putImageData(img, 0, 0);
+}
+
+function showCurrent() {
+  if (!state.fields.length) return;
+  clampPos();
+  let metaField;
+  if (state.mode === 'field') {
+    const f = state.fields[state.pos];
+    drawFieldFull(f);
+    metaField = f;
+    els.posLabel.textContent = `field ${state.pos + 1} / ${state.fields.length}`;
+  } else {
+    const f1 = state.fields[state.pos * 2];
+    const f2 = state.fields[state.pos * 2 + 1];
+    drawFrame(f1, f2);
+    metaField = f1;
+    els.posLabel.textContent = `frame ${state.pos + 1} / ${numFrames()}` +
+      (f2 ? '' : ' (single field)');
+  }
+  const crop = getCurrentCrop(metaField);
+  els.view.width = crop.x1 - crop.x0;
+  els.view.height = crop.y1 - crop.y0;
+  viewCtx.drawImage(offCanvas, crop.x0, crop.y0, crop.x1 - crop.x0, crop.y1 - crop.y0,
+    0, 0, crop.x1 - crop.x0, crop.y1 - crop.y0);
+  updateMeta(metaField);
+}
+
+function updateMeta(f) {
+  if (!f) return;
+  const m = f.meta;
+  els.mIndex.textContent = String(m.index);
+  els.mFirst.textContent = m.isFirstField ? 'yes' : 'no';
+  els.mLineOff.textContent = String(m.lineoffset);
+  els.mConf.textContent = m.syncConfidence != null ? Number(m.syncConfidence).toFixed(1) : '—';
+  els.mLineLen.textContent = m.meanlinelen != null ? Number(m.meanlinelen).toFixed(2) : '—';
+  els.mIre0.textContent = m.ire0 != null ? Math.round(m.ire0).toLocaleString() : '—';
+  els.mHzIre.textContent = m.hzIre != null ? Math.round(m.hzIre).toLocaleString() : '—';
+  els.mOffset.textContent = m.sampleOffset != null ? Math.round(m.sampleOffset).toLocaleString() : '—';
+  els.mSize.textContent = `${f.width} × ${f.height}`;
+}
+
+function stopPlayback() {
+  state.playing = false;
+  if (state.raf) cancelAnimationFrame(state.raf);
+  state.raf = 0;
+  els.playBtn.textContent = '▶';
+}
+function playLoop(ts) {
+  if (!state.playing) return;
+  if (!state.lastTs) state.lastTs = ts;
+  const dt = (ts - state.lastTs) / 1000;
+  const stepDur = 1 / fps();
+  if (dt >= stepDur) {
+    state.lastTs = ts - (dt % stepDur);
+    state.pos++;
+    if (state.pos > maxPos()) { stopPlayback(); return; }
+    showCurrent();
+  }
+  state.raf = requestAnimationFrame(playLoop);
+}
+els.playBtn.addEventListener('click', () => {
+  if (state.playing) { stopPlayback(); return; }
+  if (state.pos >= maxPos()) state.pos = 0;
+  state.playing = true;
+  state.lastTs = 0;
+  els.playBtn.textContent = '⏸';
+  state.raf = requestAnimationFrame(playLoop);
+});
+els.stepBackBtn.addEventListener('click', () => { stopPlayback(); state.pos--; showCurrent(); });
+els.stepFwdBtn.addEventListener('click', () => { stopPlayback(); state.pos++; showCurrent(); });
+els.scrub.addEventListener('input', () => { stopPlayback(); state.pos = Number(els.scrub.value); showCurrent(); });
+
+function setMode(mode) {
+  state.mode = mode;
+  els.modeFrame.classList.toggle('on', mode === 'frame');
+  els.modeField.classList.toggle('on', mode === 'field');
+  stopPlayback();
+  if (state.fields.length) {
+    state.pos = mode === 'field' ? Math.min(state.pos * 2, state.fields.length - 1) : Math.floor(state.pos / 2);
+    els.scrub.max = Math.max(0, maxPos());
+    showCurrent();
+  }
+}
+els.modeFrame.addEventListener('click', () => setMode('frame'));
+els.modeField.addEventListener('click', () => setMode('field'));
+els.fullHeightChk.addEventListener('change', () => {
+  if (state.fields.length) showCurrent();
+});
+
+// ---------------------------------------------------------------- export
+function download(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+
+function wavBlobFromInt16(int16, sampleRate) {
+  const bytesPer = 2;
+  const dataLen = int16.length * bytesPer;
+  const buf = new ArrayBuffer(44 + dataLen);
+  const dv = new DataView(buf);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, 'RIFF'); dv.setUint32(4, 36 + dataLen, true); wstr(8, 'WAVE');
+  wstr(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true); dv.setUint32(24, sampleRate, true);
+  dv.setUint32(28, sampleRate * bytesPer, true); dv.setUint16(32, bytesPer, true);
+  dv.setUint16(34, 16, true); wstr(36, 'data'); dv.setUint32(40, dataLen, true);
+  new Int16Array(buf, 44).set(int16);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+els.expTbcBtn.addEventListener('click', () => {
+  if (!state.fields.length) return;
+  const total = state.fields.reduce((a, f) => a + f.y.length, 0);
+  const all = new Uint16Array(total);
+  let o = 0;
+  for (const f of state.fields) { all.set(f.y, o); o += f.y.length; }
+  const i16 = new Int16Array(all.buffer, all.byteOffset, all.length); // uint16->int16 wrap convention
+  const rate = Math.round(state.fmt.sys.outfreqMhz * 1e6);
+  download(wavBlobFromInt16(i16, rate), 'decoded_tbc.wav');
+  logLine(`exported TBC wav: ${total.toLocaleString()} samples @ ${rate} Hz`);
+});
+
+els.expChromaBtn.addEventListener('click', () => {
+  if (!state.fields.length) return;
+  const parts = state.fields.map((f) => fieldToChromaBytes(f));
+  const total = parts.reduce((a, p) => a + p.length, 0);
+  const all = new Uint8Array(total);
+  let o = 0;
+  for (const p of parts) { all.set(p, o); o += p.length; }
+  download(new Blob([all], { type: 'application/octet-stream' }), 'decoded_chroma.bin');
+  logLine(`exported chroma bin: ${total.toLocaleString()} bytes`);
+});
+
+els.expPngBtn.addEventListener('click', () => {
+  els.view.toBlob((blob) => {
+    if (blob) download(blob, `field_${state.pos + 1}.png`);
+  }, 'image/png');
+});
+
+// populate format select from FORMAT_LIST (already in HTML; keep in sync)
+(function init() {
+  const have = new Set([...els.fmtSelect.options].map((o) => o.value));
+  for (const f of FORMAT_LIST) {
+    if (!have.has(f.id)) {
+      const opt = document.createElement('option');
+      opt.value = f.id; opt.textContent = f.label;
+      els.fmtSelect.appendChild(opt);
+    }
+  }
+  logLine('ready. Drop an RF capture (.wav/.raw), or generate the synthetic demo tape.');
+})();

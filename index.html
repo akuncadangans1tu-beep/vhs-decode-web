@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VHS Decode — Web</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1c1f24; --panel2: #23272e; --line: #31363f;
+    --txt: #d7dbe0; --dim: #8b93a1; --acc: #e8b34b; --acc2: #57b6e8;
+    --good: #6fd67f; --bad: #e86a5e;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--txt);
+    font: 14px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  header { padding: 14px 20px 10px; border-bottom: 1px solid var(--line); display: flex;
+    align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 19px; margin: 0; letter-spacing: .02em; }
+  header h1 .tape { color: var(--acc); }
+  header p { margin: 0; color: var(--dim); font-size: 12.5px; }
+  main { display: grid; grid-template-columns: 300px 1fr 260px; gap: 0; min-height: calc(100vh - 58px); }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  section.col { padding: 16px 18px; }
+  section.col + section.col { border-left: 1px solid var(--line); }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .12em; color: var(--dim);
+    margin: 18px 0 8px; }
+  h2:first-child { margin-top: 0; }
+  .dropzone { border: 1.5px dashed #3d434e; border-radius: 8px; padding: 16px 12px;
+    text-align: center; color: var(--dim); cursor: pointer; transition: border-color .15s, background .15s; }
+  .dropzone:hover, .dropzone.over { border-color: var(--acc); background: #22262d; color: var(--txt); }
+  .dropzone .fname { color: var(--txt); font-weight: 600; word-break: break-all; }
+  label { display: block; font-size: 12px; color: var(--dim); margin: 10px 0 3px; }
+  select, input[type="number"], input[type="text"] { width: 100%; background: var(--panel2);
+    color: var(--txt); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px; font-size: 13.5px; }
+  input[type="number"] { width: 100%; }
+  .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .chk { display: flex; align-items: center; gap: 8px; margin: 10px 0 0; color: var(--txt); font-size: 13px; }
+  .chk input { accent-color: var(--acc); width: 15px; height: 15px; }
+  button { background: var(--panel2); color: var(--txt); border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px 14px; font-size: 13.5px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--acc); }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--acc); color: #1a1405; border-color: var(--acc); font-weight: 700; }
+  button.primary:hover:not(:disabled) { background: #f2c464; }
+  button.wide { width: 100%; margin-top: 10px; }
+  .progressWrap { height: 8px; background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 5px; overflow: hidden; margin-top: 12px; }
+  .progressBar { height: 100%; width: 0%; background: var(--acc); transition: width .15s; }
+  #stageText { color: var(--dim); font-size: 12.5px; margin-top: 6px; min-height: 18px; }
+  #viewerWrap { background:
+      repeating-conic-gradient(#191c20 0% 25%, #15181c 0% 50%) 0 0 / 22px 22px;
+    border: 1px solid var(--line); border-radius: 8px; display: flex; align-items: center;
+    justify-content: center; min-height: 320px; padding: 12px; }
+  canvas#view { max-width: 100%; height: auto; display: block; background: #000; }
+  #transport { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  #transport input[type="range"] { flex: 1; min-width: 140px; accent-color: var(--acc); }
+  #posLabel { font-variant-numeric: tabular-nums; color: var(--dim); font-size: 13px; min-width: 150px; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg button { border: 0; border-radius: 0; padding: 7px 12px; }
+  .seg button.on { background: var(--acc); color: #1a1405; font-weight: 700; }
+  table.meta { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  table.meta td { padding: 3px 0; border-bottom: 1px dotted #2b3038; }
+  table.meta td:first-child { color: var(--dim); width: 46%; }
+  table.meta td:last-child { font-variant-numeric: tabular-nums; }
+  #log { font-family: ui-monospace, "SF Mono", Consolas, monospace; font-size: 11.5px;
+    color: var(--dim); background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 12px; height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
+  #log .ok { color: var(--good); } #log .err { color: var(--bad); }
+  .hint { color: var(--dim); font-size: 12px; margin-top: 6px; }
+  .fileRow { display: flex; gap: 8px; margin-top: 8px; }
+  .fileRow button { flex: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>VHS <span class="tape">DECODE</span> — Web</h1>
+  <p>Browser port of <span style="color:var(--txt)">oyvindln/vhs-decode</span>: RF capture → TBC → composite video, entirely in JavaScript.</p>
+</header>
+
+<main>
+  <!-- ============ LEFT: source & decode options ============ -->
+  <section class="col">
+    <h2>RF source</h2>
+    <div class="dropzone" id="dropzone">
+      Drop a capture here or click to browse<br>
+      <span class="hint">.wav (PCM/float) or raw int16le · sample rate is auto-detected</span>
+      <div class="fname" id="fileName"></div>
+    </div>
+    <input type="file" id="fileInput" accept=".wav,.raw,.bin,.s16,.u16" hidden>
+
+    <label for="fmtSelect">Tape format</label>
+    <select id="fmtSelect">
+      <option value="PAL-VHS" selected>PAL VHS</option>
+      <option value="PAL-SVHS">PAL S-VHS</option>
+      <option value="NTSC-VHS">NTSC VHS</option>
+      <option value="NTSC-SVHS">NTSC S-VHS</option>
+    </select>
+    <div class="fileRow">
+      <button id="detectBtn" title="Try PAL/NTSC lock on the first field and pick the better sync">Auto-detect format</button>
+    </div>
+
+    <div class="row2">
+      <div>
+        <label for="fsOverride">Input rate override (MHz)</label>
+        <input type="number" id="fsOverride" placeholder="auto" step="0.001" min="1">
+      </div>
+      <div>
+        <label for="maxFields">Max fields (0 = all)</label>
+        <input type="number" id="maxFields" value="0" min="0" step="1">
+      </div>
+    </div>
+
+    <label class="chk"><input type="checkbox" id="yCombChk"> Luma comb filter (y_comb)</label>
+    <label class="chk"><input type="checkbox" id="disCombChk"> Disable chroma comb filter</label>
+
+    <button id="decodeBtn" class="primary wide" disabled>Decode capture</button>
+
+    <div class="progressWrap"><div class="progressBar" id="progressBar"></div></div>
+    <div id="stageText"></div>
+
+    <h2>No capture handy?</h2>
+    <label for="demoFmt">Synthetic demo tape</label>
+    <select id="demoFmt">
+      <option value="PAL-VHS" selected>PAL VHS</option>
+      <option value="NTSC-VHS">NTSC VHS</option>
+      <option value="PAL-SVHS">PAL S-VHS</option>
+      <option value="NTSC-SVHS">NTSC S-VHS</option>
+    </select>
+    <label for="demoFields">Fields to generate</label>
+    <input type="number" id="demoFields" value="50" min="2" max="1500" step="1">
+    <button id="demoBtn" class="wide">Generate synthetic RF &amp; decode</button>
+    <p class="hint">Generates SMPTTE-style color bars as a VHS RF waveform (FM-modulated, 40 MHz) and runs it through the same decoder.</p>
+  </section>
+
+  <!-- ============ CENTER: viewer ============ -->
+  <section class="col">
+    <h2>Picture</h2>
+    <div id="viewerWrap">
+      <canvas id="view" width="720" height="576"></canvas>
+    </div>
+    <div id="transport">
+      <button id="playBtn" disabled title="Play / pause">▶</button>
+      <button id="stepBackBtn" disabled title="Previous frame/field">⏮</button>
+      <button id="stepFwdBtn" disabled title="Next frame/field">⏭</button>
+      <input type="range" id="scrub" min="0" max="0" value="0" disabled>
+      <span id="posLabel">no signal</span>
+      <span class="seg" role="group" aria-label="view mode">
+        <button id="modeFrame" class="on">Frame</button>
+        <button id="modeField">Field</button>
+      </span>
+      <label class="chk" style="margin:0" title="Show full field height including blanking instead of the active picture"><input type="checkbox" id="fullHeightChk"> Full height</label>
+    </div>
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+
+  <!-- ============ RIGHT: field info & export ============ -->
+  <section class="col">
+    <h2>Field info</h2>
+    <table class="meta" id="metaTable">
+      <tr><td>status</td><td id="mStatus">idle</td></tr>
+      <tr><td>fields decoded</td><td id="mFields">0</td></tr>
+      <tr><td>field #</td><td id="mIndex">—</td></tr>
+      <tr><td>first field</td><td id="mFirst">—</td></tr>
+      <tr><td>line offset</td><td id="mLineOff">—</td></tr>
+      <tr><td>sync confidence</td><td id="mConf">—</td></tr>
+      <tr><td>mean line length</td><td id="mLineLen">—</td></tr>
+      <tr><td>IRE 0 level (Hz)</td><td id="mIre0">—</td></tr>
+      <tr><td>Hz / IRE</td><td id="mHzIre">—</td></tr>
+      <tr><td>sample offset</td><td id="mOffset">—</td></tr>
+      <tr><td>picture size</td><td id="mSize">—</td></tr>
+    </table>
+
+    <h2>Export</h2>
+    <button id="expTbcBtn" class="wide" disabled>TBC video (.wav)</button>
+    <button id="expChromaBtn" class="wide" disabled>Chroma, color-under (.bin)</button>
+    <button id="expPngBtn" class="wide" disabled>Current picture (.png)</button>
+    <p class="hint">TBC WAV is 16-bit mono at 4·f<sub>sc</sub> with the same uint16→int16 wrap convention as ld-decode/vhs-decode tools (open with the video offset applied, e.g. in VirtualDub2/LDAPDecode tools).</p>
+    <p class="hint">Chroma bin: int16le color-under samples in TBC raster order, one field after another.</p>
+  </section>
+</main>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

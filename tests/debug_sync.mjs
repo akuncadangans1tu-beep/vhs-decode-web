@@ -1,0 +1,33 @@
+import { getFormat } from '../src/formats.js';
+import { generateSyntheticRF } from '../src/synth.js';
+import { VHSRFDecode } from '../src/demod.js';
+import { FieldDecoder } from '../src/field.js';
+import { findpulses, getTimings, refinepulses, processVBlank, computeLineLen, boxcarSmooth, percentile } from '../src/sync.js';
+
+const fmt = getFormat('PAL', 'VHS');
+const synth = generateSyntheticRF(fmt, { fields: 2, noise: 0.005 });
+console.log('samples', synth.samples.length);
+const rfd = new VHSRFDecode(fmt, { fs: 40e6 });
+console.log('ire0', rfd.sys.ire0, 'hzIre', rfd.sys.hzIre, 'syncHz', rfd.iretohz(fmt.sys.vsyncIre));
+const segLen = Math.round((fmt.sys.outlinelen ? 400 : 0) * 0 + 400 * 2560);
+const demod = rfd.demodRange(synth.samples, 0, Math.min(synth.samples.length, 1100000));
+const d05 = demod.demod05;
+let mn = 1e18, mx = -1e18, sum = 0;
+for (let i = 0; i < d05.length; i++) { const v = d05[i]; if (v < mn) mn = v; if (v > mx) mx = v; sum += v; }
+console.log('demod05 min/max/mean', mn, mx, sum / d05.length);
+const fd = new FieldDecoder(fmt, rfd, {});
+const approxTransition = fd.usectoinpx(0.22);
+let ws = Math.max(3, Math.round(approxTransition)); if (ws % 2 === 0) ws++;
+const filt = boxcarSmooth(d05, ws);
+const tip = percentile(filt, 0.05), blank = percentile(filt, 0.25);
+console.log('tip/blank/slicer', tip, blank, (tip + blank) / 2, 'nominal slicer', (rfd.iretohz(0) + rfd.iretohz(fmt.sys.vsyncIre)) / 2);
+const raw = findpulses(filt, (tip + blank) / 2);
+console.log('raw pulses', raw.length, 'first lens', raw.slice(0, 12).map(p => p.len));
+const LT = getTimings(fmt.sys, 40, raw);
+console.log('LT', LT);
+const valid = refinepulses(raw, LT, fmt.sys.numPulses, fd.inlinelen);
+console.log('valid pulses', valid.length, 'types head', valid.slice(0, 30).map(v => v.type));
+console.log('meanlinelen', computeLineLen(valid, fd.inlinelen), 'nominal', fd.inlinelen);
+console.log('processVBlank', processVBlank(valid, fmt.sys, 'PAL', 40, fd.inlinelen));
+const res = fd.process(demod);
+console.log('field process', res);
