@@ -355,10 +355,42 @@ export function boxcarSmooth(data, windowSize) {
   return out;
 }
 
-/** Percentile of a Float32Array (copies + sorts; segment-sized inputs only). */
-export function percentile(data, q) {
+/** k-th smallest (0-based) via iterative quickselect with median-of-3
+ *  pivot and 3-way partition. Rearranges `a`. O(n) instead of O(n log n). */
+function kthSmallest(a, k) {
+  let lo = 0, hi = a.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const x = a[lo], y = a[mid], z = a[hi];
+    const piv = x < y ? (y < z ? y : (x < z ? z : x)) : (x < z ? x : (y < z ? z : y));
+    let lt = lo, i = lo, gt = hi;
+    while (i <= gt) {
+      const v = a[i];
+      if (v < piv) { a[i] = a[lt]; a[lt] = v; lt++; i++; }
+      else if (v > piv) { a[i] = a[gt]; a[gt] = v; gt--; }
+      else i++;
+    }
+    if (k < lt) hi = lt - 1;
+    else if (k > gt) lo = gt + 1;
+    else return piv;
+  }
+  return a[lo];
+}
+
+/**
+ * Percentiles of a Float32Array with quickselect (same index convention as
+ * before: element floor(q * length) of the sorted order; exact same values,
+ * O(n) per percentile on one shared copy instead of a full sort each).
+ */
+export function percentiles(data, qs) {
   const copy = Float32Array.from(data);
-  copy.sort();
-  const idx = Math.min(copy.length - 1, Math.max(0, Math.floor(q * copy.length)));
-  return copy[idx];
+  const n = copy.length;
+  return qs.map((q) => {
+    const idx = Math.min(n - 1, Math.max(0, Math.floor(q * n)));
+    return kthSmallest(copy, idx);
+  });
+}
+
+export function percentile(data, q) {
+  return percentiles(data, [q])[0];
 }

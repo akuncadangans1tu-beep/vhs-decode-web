@@ -3,11 +3,12 @@ import {
   parseWav, parseRaw, decodeRF, formatFromId, fieldToTBCBytes, fieldToChromaBytes,
 } from './src/decoder.js';
 import { FORMAT_LIST } from './src/formats.js';
-import { generateSyntheticRF } from './src/synth.js';
+// synth.js is loaded lazily (dynamic import) only when the demo is generated
+// on the main thread — keeps initial page load light on slow laptops.
 
 const $ = (id) => document.getElementById(id);
 const els = {
-  dropzone: $('dropzone'), fileInput: $('fileInput'), fileName: $('fileName'),
+  dropzone: $('dropzone'), fileInput: $('fileInput'), fileName: $('fileName'), audioPreview: $('audioPreview'),
   fmtSelect: $('fmtSelect'), detectBtn: $('detectBtn'),
   fsOverride: $('fsOverride'), maxFields: $('maxFields'),
   yCombChk: $('yCombChk'), disCombChk: $('disCombChk'),
@@ -222,16 +223,43 @@ async function parseCapture(buf, isWav, rawRate) {
   return { samples: parseRaw(buf, 's16'), sampleRate: rawRate, channels: 1 };
 }
 
+let audioPreviewUrl = null;
+function setAudioPreview(file) {
+  // Show the browser's own audio player for the dropped file. Purely a
+  // convenience preview — never touches decoder state.
+  try {
+    const el = els.audioPreview;
+    if (!el || typeof URL.createObjectURL !== 'function') return;
+    if (audioPreviewUrl) { try { URL.revokeObjectURL(audioPreviewUrl); } catch (_) { /* ignore */ } }
+    audioPreviewUrl = URL.createObjectURL(file);
+    el.src = audioPreviewUrl;
+    el.hidden = false;
+  } catch (_) { /* preview is best-effort only */ }
+}
+
 async function loadFile(file) {
   if (state.busy) { logLine('busy — wait for the current job to finish first', 'err'); return; }
+  const ext = ((file.name || '').split('.').pop() || '').toLowerCase();
+  const isWav = ext === 'wav';
+  const compressedAudio = ['mp3', 'm4a', 'aac', 'ogg', 'opus', 'flac', 'webm', 'wma'].includes(ext);
+  const mimeAudio = (file.type || '').startsWith('audio/');
+  const rawLike = ['', 'raw', 'bin', 's16', 'u16', 'int16'].includes(ext);
   try {
-    if (/\.(mp3|m4a|aac|ogg|opus|flac|webm|wma)$/i.test(file.name)) {
-      logLine(`error loading ${file.name}: compressed audio files are not supported — ` +
-        `use an uncompressed WAV capture (PCM) or a raw s16 capture`, 'err');
+    if (compressedAudio || (mimeAudio && !isWav)) {
+      // Any compressed/other audio can be dropped safely: preview it, leave
+      // decoder state untouched. (Decoding needs a WAV/raw RF capture.)
+      setAudioPreview(file);
+      logLine(`loaded ${file.name}: audio preview only below — decoding needs a WAV/raw VHS RF capture ` +
+        `(≥10 MHz); compressed audio cannot carry the FM carrier data this decoder reads. ` +
+        `Nothing was overwritten: use "Generate synthetic RF & decode" to see the decoder in action.`);
+      return;
+    }
+    if (!isWav && !rawLike) {
+      logLine(`error loading ${file.name}: unsupported file type ".${ext}" — drop a .wav/.raw RF capture, ` +
+        `or any audio file to preview it`, 'err');
       return;
     }
     const buf = await file.arrayBuffer();
-    const isWav = /\.wav$/i.test(file.name);
     const rawRate = Number(els.fsOverride.value || 0) * 1e6 || 40e6;
     const parsed = await parseCapture(buf, isWav, rawRate);
     if (!parsed.samples || !Number.isFinite(parsed.sampleRate) || parsed.sampleRate <= 0) {
@@ -243,6 +271,7 @@ async function loadFile(file) {
     els.fileName.textContent =
       `${file.name} — ${parsed.samples.length.toLocaleString()} samples @ ${(parsed.sampleRate / 1e6).toFixed(3)} MHz`;
     els.decodeBtn.disabled = state.busy;
+    if (parsed.sampleRate <= 192000) setAudioPreview(file); // ordinary audio: let the user listen to it
     logLine(`loaded ${file.name}: ${parsed.samples.length.toLocaleString()} samples @ ${parsed.sampleRate} Hz` +
       (parsed.channels > 1 ? ` (${parsed.channels} channels — using channel 1)` : ''));
     if (parsed.sampleRate < 10e6) {
@@ -395,7 +424,7 @@ function pickDetected(results) {
 
 els.demoBtn.addEventListener('click', async () => {
   const fmtId = els.demoFmt.value;
-  const nFields = Math.max(2, parseInt(els.demoFields.value, 10) || 30);
+  const nFields = Math.max(2, parseInt(els.demoFields.value, 10) || 12);
   stopPlayback();
   setBusy(true);
   setStatus('generating demo tape');
@@ -424,6 +453,7 @@ els.demoBtn.addEventListener('click', async () => {
       // fallback (no Worker): generation is synchronous — yield once so the
       // status text paints first, and use the fast rate40 synth path
       await new Promise((r) => setTimeout(r, 30));
+      const { generateSyntheticRF } = await import('./src/synth.js');
       const synth = generateSyntheticRF(fmt, { fields: nFields + 2, noise: 0.01, rate40: true });
       synthSamples = synth.samples;
       ({ fields } = await decodeRF(synthSamples, 40e6, fmt, { ...decodeOpts(), maxFields: nFields }));

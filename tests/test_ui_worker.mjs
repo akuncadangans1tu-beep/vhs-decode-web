@@ -172,6 +172,21 @@ try {
 } catch (e) { fail(`decode: ${e.message}\n--- log ---\n${logText()}`); }
 ok(elById('mFields').textContent === '2', `worker decode: 2 fields (got "${elById('mFields').textContent}")`);
 
+// ---------- 2b) compressed audio drop: preview only, state untouched ----------
+{
+  const mp3File = { name: 'Gary Come Home.mp3', type: 'audio/mpeg', arrayBuffer: async () => new ArrayBuffer(16) };
+  const ev = { preventDefault: () => {}, dataTransfer: { files: [mp3File] } };
+  const rs = dropHandlers.map((fn) => fn(ev)).filter(Boolean);
+  await withTimeout(Promise.all(rs), 30000, 'mp3 drop');
+  ok(/preview only/i.test(logText()), 'mp3 drop: preview-only logged, no breakage');
+  ok(elById('audioPreview').src === 'blob:fake', 'mp3 drop: audio preview element set');
+  ok(elById('mFields').textContent === '2', 'mp3 drop: previously decoded fields untouched');
+  const txtFile = { name: 'notes.txt', type: 'text/plain', arrayBuffer: async () => new ArrayBuffer(4) };
+  const ev2 = { preventDefault: () => {}, dataTransfer: { files: [txtFile] } };
+  await withTimeout(Promise.all(dropHandlers.map((fn) => fn(ev2)).filter(Boolean)), 30000, 'txt drop');
+  ok(/unsupported file type/i.test(logText()), 'txt drop: friendly unsupported-type message');
+}
+
 // ---------- 3) low-rate WAV: friendly error, busy cleared, app still usable ----------
 {
   const dv = new DataView(new ArrayBuffer(44));
@@ -191,6 +206,7 @@ ok(elById('mFields').textContent === '2', `worker decode: 2 fields (got "${elByI
   } catch (e) { fail(`low-rate decode threw: ${e.message}`); }
   ok(/too low/i.test(logText()), 'low-rate: friendly "too low" error logged');
   ok(elById('demoBtn').disabled === false, 'low-rate: busy cleared after error');
+  ok(elById('audioPreview').src === 'blob:fake', 'low-rate wav: audio preview offered');
 }
 
 console.log('PASS: UI + worker integration');

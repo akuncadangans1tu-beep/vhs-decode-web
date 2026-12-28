@@ -7,7 +7,7 @@
 import {
   findpulses, getTimings, refinepulses, processVBlank, computeLineLen,
   validPulsesToLinelocs, refineLinelocsHsync, computeDerivError,
-  fixBadlines, boxcarSmooth, percentile, HSYNC, EQPL1, VSYNC, EQPL2,
+  fixBadlines, boxcarSmooth, percentiles, HSYNC, EQPL1, VSYNC, EQPL2,
 } from './sync.js';
 
 const SINC_TAPS = 16;
@@ -114,8 +114,7 @@ export class FieldDecoder {
     let windowSize = Math.max(3, Math.round(approxTransition));
     if (windowSize % 2 === 0) windowSize += 1;
     const filtered = boxcarSmooth(demod05, windowSize);
-    const syncTipEst = percentile(filtered, 0.05);
-    const blankingEst = percentile(filtered, 0.25);
+    const [syncTipEst, blankingEst] = percentiles(filtered, [0.05, 0.25]);
     const slicer = (syncTipEst + blankingEst) / 2;
     let rawpulses = findpulses(filtered, slicer);
     this.syncTipLevel = syncTipEst;
@@ -238,12 +237,17 @@ export class FieldDecoder {
     const dsout = new Float32Array(linesout * outwidth);
     const bufLen = channel.length;
     const dsoutStart = outwidth * (this.lineoffset + 1);
+    const inlinelen = this.inlinelen;
+    const kMax = linelocs.length - 2;
     for (let i = dsoutStart; i < dsoutStart + dsout.length; i++) {
-      let levelAdjust = wowAt(i);
-      if (Math.abs(levelAdjust - median) > threshold) levelAdjust = median;
       const expected = i * outscale;
-      const k = Math.max(0, Math.min(linelocs.length - 2, Math.floor(expected / this.inlinelen)));
-      const fracK = (expected - k * this.inlinelen) / this.inlinelen;
+      let k = Math.floor(expected / inlinelen);
+      if (k < 0) k = 0; else if (k > kMax) k = kMax;
+      // wow level for this output sample (same formula as wowAt, reusing k)
+      const span = linelocs[k + 1] - linelocs[k];
+      let levelAdjust = span > 0 ? span / inlinelen : 1;
+      if (Math.abs(levelAdjust - median) > threshold) levelAdjust = median;
+      const fracK = (expected - k * inlinelen) / inlinelen;
       const coord = (linelocs[k] + (linelocs[k + 1] - linelocs[k]) * Math.min(1, Math.max(0, fracK))) + shift;
       const coordInt = Math.floor(coord);
       const frac = coord - coordInt;

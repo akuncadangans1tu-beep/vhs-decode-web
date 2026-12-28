@@ -87,7 +87,8 @@
       Regular music/video audio (44.1/48 kHz) cannot contain the RF signal and will be refused.</span>
       <div class="fname" id="fileName"></div>
     </div>
-    <input type="file" id="fileInput" accept=".wav,.raw,.bin,.s16,.u16" hidden>
+    <audio id="audioPreview" controls hidden style="width:100%;margin-top:8px"></audio>
+    <input type="file" id="fileInput" accept=".wav,.raw,.bin,.s16,.u16,.mp3,.m4a,.aac,.ogg,.flac,.webm" hidden>
 
     <label for="fmtSelect">Tape format</label>
     <select id="fmtSelect">
@@ -129,7 +130,7 @@
       <option value="NTSC-SVHS">NTSC S-VHS</option>
     </select>
     <label for="demoFields">Fields to generate</label>
-    <input type="number" id="demoFields" value="50" min="2" max="1500" step="1">
+    <input type="number" id="demoFields" value="12" min="2" max="1500" step="1">
     <button id="demoBtn" class="wide">Generate synthetic RF &amp; decode</button>
     <p class="hint">Generates SMPTTE-style color bars as a VHS RF waveform (FM-modulated, 40 MHz) and runs it through the same decoder.</p>
   </section>
