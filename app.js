@@ -54,7 +54,7 @@ function setBusy(b) {
   els.decodeBtn.disabled = b || !state.samples;
   els.demoBtn.disabled = b;
   els.detectBtn.disabled = b || !state.samples;
-  els.cancelBtn.hidden = !(b && worker);
+  if (els.cancelBtn) els.cancelBtn.hidden = !(b && worker);
 }
 // (cancel visibility also refreshed by applyBusyCancelVisibility() calls)
 
@@ -64,14 +64,49 @@ function setBusy(b) {
 // Worker API is unavailable).
 let worker = null;
 let workerJob = null;
+let workerBroken = false;   // set once the worker fails to start / crashes
+let workerGen = 0;          // bumped on terminate/cancel to invalidate waiters
+let workerReadyPromise = null;
+let workerReadyResolve = null;
+
+function workerFailureError(msg) {
+  const e = new Error(msg);
+  e.workerFailure = true;   // distinct from decode errors reported by the worker
+  return e;
+}
+
+function applyBusyCancelVisibility() {
+  if (els.cancelBtn) els.cancelBtn.hidden = !(state.busy && worker);
+}
+
+function killWorker(reason) {
+  workerBroken = true;
+  workerGen++;
+  if (worker) { try { worker.terminate(); } catch (_) { /* already gone */ } worker = null; }
+  workerReadyPromise = null; workerReadyResolve = null;
+  if (workerJob) {
+    const job = workerJob; workerJob = null;
+    job.reject(workerFailureError(reason));
+  }
+  applyBusyCancelVisibility();
+}
+
 function ensureWorker() {
   if (worker) return worker;
-  if (typeof Worker === 'undefined') return null;
+  if (workerBroken || typeof Worker === 'undefined') return null;
   try {
     worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-  } catch (_) { return null; }
+  } catch (_) {
+    workerBroken = true;
+    return null;
+  }
+  workerReadyPromise = new Promise((res) => { workerReadyResolve = res; });
   worker.onmessage = (e) => {
     const m = e.data;
+    if (m.type === 'ready') {
+      if (workerReadyResolve) { const r = workerReadyResolve; workerReadyResolve = null; r(); }
+      return;
+    }
     if (m.type === 'progress') {
       setProgress(m.frac || 0, `${m.stage}${m.fields != null ? `… ${m.fields} field(s)` : '…'}`);
       return;
@@ -82,28 +117,60 @@ function ensureWorker() {
     else job.resolve(m);
   };
   worker.onerror = (ev) => {
-    if (workerJob) {
-      const job = workerJob; workerJob = null;
-      job.reject(new Error(ev.message || 'worker crashed (possibly out of memory)'));
-    }
+    killWorker((ev && ev.message) || 'worker crashed (possibly out of memory or failed to load)');
   };
+  if (typeof worker.addEventListener === 'function') {
+    worker.addEventListener('messageerror', () => killWorker('worker message error'));
+  }
   return worker;
 }
-function workerAvailable() { return !!ensureWorker(); }
+
+function workerAvailable() { return !workerBroken && !!ensureWorker(); }
+
+async function waitWorkerReady() {
+  const w = ensureWorker();
+  if (!w || workerBroken) throw workerFailureError('Web Worker unavailable');
+  const gen = workerGen;
+  let timer = null;
+  const timeout = new Promise((_, rej) => {
+    timer = setTimeout(() => rej(workerFailureError(
+      'Web Worker did not start within 5s (this browser may not support module workers)')), 5000);
+  });
+  try {
+    await Promise.race([workerReadyPromise, timeout]);
+  } catch (e) {
+    clearTimeout(timer);
+    if (gen !== workerGen) throw new Error('cancelled');
+    killWorker(e.message);
+    throw e;
+  }
+  clearTimeout(timer);
+  if (gen !== workerGen) throw new Error('cancelled');
+}
+
 function workerCall(msg) {
-  return new Promise((resolve, reject) => {
+  return (async () => {
+    await waitWorkerReady();
     const w = ensureWorker();
-    if (!w) { reject(new Error('Web Worker unavailable')); return; }
-    workerJob = { resolve, reject };
-    applyBusyCancelVisibility();
-    w.postMessage(msg);
+    if (!w) throw workerFailureError('Web Worker unavailable');
+    return await new Promise((resolve, reject) => {
+      workerJob = { resolve, reject };
+      applyBusyCancelVisibility();
+      try { w.postMessage(msg); }
+      catch (e) { workerJob = null; reject(workerFailureError(e.message)); }
+    });
+  })();
+}
+
+if (els.cancelBtn) {
+  els.cancelBtn.addEventListener('click', () => {
+    workerGen++;
+    if (worker) { try { worker.terminate(); } catch (_) { /* already gone */ } worker = null; }
+    workerReadyPromise = null;
+    if (workerReadyResolve) { const r = workerReadyResolve; workerReadyResolve = null; r(); }
+    if (workerJob) { const job = workerJob; workerJob = null; job.reject(new Error('cancelled')); }
   });
 }
-els.cancelBtn.addEventListener('click', () => {
-  if (worker) { worker.terminate(); worker = null; }
-  if (workerJob) { const job = workerJob; workerJob = null; job.reject(new Error('cancelled')); }
-});
-function applyBusyCancelVisibility() { els.cancelBtn.hidden = !(state.busy && worker); }
 
 // ---------------------------------------------------------------- file intake
 els.dropzone.addEventListener('click', () => els.fileInput.click());
@@ -123,8 +190,13 @@ window.addEventListener('drop', (e) => {
 
 async function parseCapture(buf, isWav, rawRate) {
   if (workerAvailable()) {
-    const m = await workerCall({ type: 'parse', buffer: buf, isWav, kind: 's16', sampleRate: rawRate });
-    return { samples: new Float32Array(m.samples), sampleRate: m.sampleRate, channels: m.channels || 1 };
+    try {
+      const m = await workerCall({ type: 'parse', buffer: buf, isWav, kind: 's16', sampleRate: rawRate });
+      return { samples: new Float32Array(m.samples), sampleRate: m.sampleRate, channels: m.channels || 1 };
+    } catch (e) {
+      if (!e || !e.workerFailure) throw e;
+      logLine(`worker unavailable (${e.message}) — parsing on the main thread instead`, 'err');
+    }
   }
   if (isWav) {
     const p = parseWav(buf);
@@ -202,12 +274,20 @@ async function runDecode(samples, sampleRate, fmtId, label, extraOpts = {}) {
   try {
     const fmt = formatFromId(fmtId);
     let fields;
+    let usedWorker = false;
     if (workerAvailable()) {
-      const opts = { ...decodeOpts(), ...extraOpts };
-      delete opts.onProgress;
-      const m = await workerCall({ type: 'decode', samples: samples.buffer, sampleRate, fmtId, opts });
-      fields = reviveFields(m.fields);
-    } else {
+      try {
+        const opts = { ...decodeOpts(), ...extraOpts };
+        delete opts.onProgress;
+        const m = await workerCall({ type: 'decode', samples: samples.buffer, sampleRate, fmtId, opts });
+        fields = reviveFields(m.fields);
+        usedWorker = true;
+      } catch (e) {
+        if (!e || !e.workerFailure) throw e;
+        logLine(`worker unavailable (${e.message}) — decoding on the main thread now; the page may freeze on long captures`, 'err');
+      }
+    }
+    if (!usedWorker) {
       ({ fields } = await decodeRF(samples, sampleRate, fmt, { ...decodeOpts(), ...extraOpts }));
     }
     acceptFields(fields, fmt, fmtId, t0);
@@ -231,11 +311,17 @@ els.detectBtn.addEventListener('click', async () => {
   setStatus('detecting format');
   logLine('auto-detect: trying PAL VHS and NTSC VHS lock…');
   try {
-    let results;
+    let results = null;
     if (workerAvailable()) {
-      const m = await workerCall({ type: 'detect', samples: state.samples.buffer, sampleRate: state.sampleRate });
-      results = m.results;
-    } else {
+      try {
+        const m = await workerCall({ type: 'detect', samples: state.samples.buffer, sampleRate: state.sampleRate });
+        results = m.results;
+      } catch (e) {
+        if (!e || !e.workerFailure) throw e;
+        logLine(`worker unavailable (${e.message}) — auto-detecting on the main thread instead`, 'err');
+      }
+    }
+    if (!results) {
       results = [];
       for (const id of ['PAL-VHS', 'NTSC-VHS']) {
         const fmt = formatFromId(id);
@@ -290,13 +376,21 @@ els.demoBtn.addEventListener('click', async () => {
     els.fmtSelect.value = fmtId;
     const fmt = formatFromId(fmtId);
     let fields, synthSamples;
+    let usedWorker = false;
     if (workerAvailable()) {
-      const opts = { ...decodeOpts(), maxFields: nFields };
-      delete opts.onProgress;
-      const m = await workerCall({ type: 'synth', fmtId, fields: nFields + 2, noise: 0.01, opts });
-      fields = reviveFields(m.fields);
-      synthSamples = new Float32Array(m.synthSamples);
-    } else {
+      try {
+        const opts = { ...decodeOpts(), maxFields: nFields };
+        delete opts.onProgress;
+        const m = await workerCall({ type: 'synth', fmtId, fields: nFields + 2, noise: 0.01, opts });
+        fields = reviveFields(m.fields);
+        synthSamples = new Float32Array(m.synthSamples);
+        usedWorker = true;
+      } catch (e) {
+        if (!e || !e.workerFailure) throw e;
+        logLine(`worker unavailable (${e.message}) — generating the demo on the main thread instead`, 'err');
+      }
+    }
+    if (!usedWorker) {
       // fallback (no Worker): generation is synchronous — yield once so the
       // status text paints first, and use the fast rate40 synth path
       await new Promise((r) => setTimeout(r, 30));
