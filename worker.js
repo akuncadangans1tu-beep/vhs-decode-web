@@ -15,6 +15,7 @@
 // keeps its copies; outputs produced here are transferred back zero-copy.
 
 import { parseWav, parseRaw, decodeRF, formatFromId } from './src/decoder.js';
+import { makeAudioPicture } from './src/audio2tape.js';
 // synth.js is imported lazily in the 'synth' branch below: it is only needed
 // for demo generation, and skipping it speeds worker startup (relevant on
 // slow laptops / when the ready-ping times out).
@@ -72,6 +73,16 @@ self.onmessage = async (e) => {
       const fmtS = formatFromId(msg.fmtId);
       const synth = generateSyntheticRF(fmtS, {
         fields: msg.fields, noise: msg.noise ?? 0.01, rate40: true,
+      });
+      await runDecodeJob(synth.samples, 40e6, msg.fmtId, msg.opts || {}, true, msg.jobId);
+    } else if (msg.type === 'audiotape') {
+      self.postMessage({ type: 'progress', stage: 'converting audio to synthetic tape…', frac: 0 });
+      const { generateSyntheticRF } = await import('./src/synth.js');
+      const fmtT = formatFromId(msg.fmtId);
+      const audio = new Float32Array(msg.samples);
+      const { pictureFn } = makeAudioPicture(audio, msg.sampleRate, fmtT, msg.fields);
+      const synth = generateSyntheticRF(fmtT, {
+        fields: msg.fields, noise: 0.01, rate40: true, pictureFn,
       });
       await runDecodeJob(synth.samples, 40e6, msg.fmtId, msg.opts || {}, true, msg.jobId);
     } else if (msg.type === 'detect') {

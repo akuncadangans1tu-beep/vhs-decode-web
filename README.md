@@ -18,7 +18,13 @@ python3 -m http.server 8000 --bind 0.0.0.0
   internally) — pick the tape format (or use *Auto-detect format*), and
   press **Decode capture**. Regular audio files (44.1/48 kHz music, video
   soundtracks) cannot contain the ~4 MHz FM carrier and are refused with an
-  explanatory message; compressed audio (.mp3/.m4a/...) is not supported.
+  explanatory message; compressed audio (.mp3/.m4a/...) is preview-only.
+  Ordinary audio files can instead be **converted to a synthetic tape**:
+  load the audio WAV, press *Convert audio to synthetic tape & decode*, and
+  the waveform (wrapped into the picture, amplitude-colored) is FM-encoded
+  as a VHS RF waveform, decoded through the normal pipeline, and shown in
+  the viewer — the converted 40 MHz RF can also be exported like a capture.
+  (Audio is time-scaled to fit the generated fields.)
 - **No capture handy?** *Generate synthetic RF & decode* synthesizes a
   color-bars VHS RF waveform (FM-modulated at 40 MHz) and decodes it through
   the same pipeline.
@@ -68,6 +74,7 @@ node tests/test_ui_worker.mjs          # UI + real Worker path (env: BROKEN_WORK
 node tests/test_worker.mjs             # worker protocol end-to-end
 node tests/test_rates_wav.mjs          # sample-rate policy + WAV variants
 node tests/test_fft_packed.mjs         # packed real-FFT equivalence vs plain FFT
+node tests/test_audio2tape.mjs         # audio -> synthetic tape conversion
 node tests/debug_fft.mjs               # FFT/filter sanity checks
 ```
 
