@@ -88,7 +88,7 @@ export function generateSyntheticRF(fmt, opts = {}) {
     {
       const startIdx = activeLines.length - (fl - 2);
       for (let ri = 0; ri < fl - 2; ri++) {
-        if (activeLines[startIdx + ri]) activeLines[startIdx + ri].retainedIdx = ri;
+        if (activeLines[startIdx + ri]) { activeLines[startIdx + ri].retainedIdx = ri; activeLines[startIdx + ri].fieldIndex = f; }
       }
     }
     // pad to next field boundary handled by next loop iteration's 2 lines
@@ -112,15 +112,19 @@ export function generateSyntheticRF(fmt, opts = {}) {
     const startSample = Math.round(a.tStart * outFs / 1e6);
     const lineSamples = Math.round(H * outFs / 1e6);
     const frameLine = a.frameLine;
-    const isActive = frameLine >= activeLo && frameLine <= activeHi;
+    // frameLine counts continuously across fields; convert to line-in-field
+    const framePos = ((frameLine - 1) % sys.frameLines + sys.frameLines) % sys.frameLines;
+    const inFirst = framePos < sys.fieldLines[0];
+    const localLine = inFirst ? framePos + 1 : framePos - sys.fieldLines[0] + 1;
+    const isActive = localLine >= activeLo && localLine <= activeHi;
     // vertical position within active area for pattern
-    const vFrac = isActive ? (frameLine - activeLo) / Math.max(1, activeHi - activeLo) : 0;
+    const vFrac = isActive ? (localLine - activeLo) / Math.max(1, activeHi - activeLo) : 0;
     // PAL V switch parity follows the retained-line grid (the field's own
     // line numbering after lineoffset removal): even retained lines +.
     // Lines with unknown retainedIdx (warm-up context) keep frame parity.
     const sSign = (a.retainedIdx === null || a.retainedIdx === undefined)
       ? ((frameLine % 2 === 1) ? 1 : -1)
-      : ((a.retainedIdx % 2 === 0) ? 1 : -1);
+      : (((a.retainedIdx + (a.fieldIndex || 0)) % 2 === 0) ? 1 : -1);
     for (let s = 0; s < lineSamples; s++) {
       const idx = startSample + s;
       if (idx >= nOut) break;

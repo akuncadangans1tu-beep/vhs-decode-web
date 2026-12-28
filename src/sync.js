@@ -68,6 +68,9 @@ export function getTimings(sys, freqMHz, rawpulses) {
   // makes slicer-level pulse widths vary by more than that on real decodes,
   // dropping otherwise-valid hsyncs (upstream's newer _get_pulses width
   // discriminator uses 0.6x-1.4x). Widen to ±0.9 µs, still clear of EQ/VSYNC.
+  // (Widening further to ±1.1 µs admitted ringing spurs as HSYNCs on PAL and
+  // shifted lineloc assignments; the refinepulses anchor search handles the
+  // remaining width outliers instead.)
   LT.hsync = [median + us2px(-0.9), median + us2px(0.9)];
   LT.hsyncOffset = median - hsyncTypical;
   LT.eq = [us2px(sys.eqPulseUS - 0.5) + LT.hsyncOffset, us2px(sys.eqPulseUS + 0.5) + LT.hsyncOffset];
@@ -141,10 +144,27 @@ export function refinepulses(rawpulses, LT, numPulses, inlinelen) {
       valid.push({ type: HSYNC, pulse: cur, good });
       i += 1;
     } else if (i > 2 && inrange(cur.len, ...LT.eq) && valid.length && valid[valid.length - 1].type === HSYNC) {
-      const { done, pulses } = runVblankStateMachine(rawpulses.slice(i - 2, i + 24), LT, numPulses, inlinelen);
+      // Upstream slices [i-2, i+24) so the machine anchors on the two HSYNCs
+      // preceding the EQ run. If neither is in the hsync width window (a
+      // width outlier or a spurious ringing pulse), the machine can never
+      // anchor and the whole vblank group is lost; search back a few pulses
+      // for an in-window HSYNC anchor instead.
+      let anchor = i - 2;
+      if (!inrange(rawpulses[anchor].len, ...LT.hsync) && !(rawpulses[anchor + 1] && inrange(rawpulses[anchor + 1].len, ...LT.hsync))) {
+        for (let b = i - 1; b >= Math.max(0, i - 8); b--) {
+          if (inrange(rawpulses[b].len, ...LT.hsync)) { anchor = b; break; }
+        }
+      }
+      const { done, pulses } = runVblankStateMachine(rawpulses.slice(anchor, i + 24), LT, numPulses, inlinelen);
       if (done) {
-        for (const p of pulses.slice(2)) valid.push(p);
-        i += pulses.length - 2;
+        const lastValidStart = valid[valid.length - 1].pulse.start;
+        let consumedUpTo = anchor;
+        for (const p of pulses) {
+          const idx = rawpulses.indexOf(p.pulse);
+          if (idx > consumedUpTo) consumedUpTo = idx;
+          if (p.pulse.start > lastValidStart) valid.push(p);
+        }
+        i = consumedUpTo + 1;
       } else i += 1;
     } else i += 1;
   }
