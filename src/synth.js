@@ -17,7 +17,10 @@ export function generateSyntheticRF(fmt, opts = {}) {
   const isPAL = fmt.system === 'PAL';
   const nFields = opts.fields ?? 2;
   const noise = opts.noise ?? 0.015;
-  const outFs = sys.outfreqMhz * 1e6;
+  // opts.rate40: build the waveform directly at 40 MHz (skips the final
+  // resample; used by the browser demo where generation speed matters).
+  // Default path is unchanged (build at 4*fsc, resample to 40 MHz).
+  const outFs = opts.rate40 ? 40e6 : sys.outfreqMhz * 1e6;
   const fsc = sys.fscMhz * 1e6;
   const H = sys.linePeriodUs;
   const numPulses = sys.numPulses;
@@ -172,7 +175,7 @@ export function generateSyntheticRF(fmt, opts = {}) {
   }
 
   // --- heterodyne down to color-under at output rate ---
-  const hetScale = (sys.fscMhz + rf.colorUnderCarrier / 1e6) / (4 * sys.fscMhz);
+  const hetScale = (sys.fscMhz * 1e6 + rf.colorUnderCarrier) / outFs; // cycles/sample at outFs
   const under = new Float64Array(nOut);
   // Per-line heterodyne phase rotation, mirroring a real VCR track: each
   // field is recorded with track rotation[f % 2] (the offset steps by that

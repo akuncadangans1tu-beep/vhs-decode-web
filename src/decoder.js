@@ -13,45 +13,70 @@ import { getFormat } from './formats.js';
 export function parseWav(buf) {
   const view = new DataView(buf);
   const text = (o, n) => { let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(view.getUint8(o + i)); return s; };
-  if (text(0, 4) !== 'RIFF' || text(8, 4) !== 'WAVE') throw new Error('Not a WAV file');
-  let fmt = null, dataOff = -1, dataLen = 0;
+  const magic = text(0, 4);
+  const isRF64 = magic === 'RF64';
+  if ((magic !== 'RIFF' && !isRF64) || text(8, 4) !== 'WAVE') throw new Error('Not a WAV file');
+  let fmt = null, dataOff = -1, dataLen = 0, ds64DataLen = null;
   let off = 12;
   while (off + 8 <= view.byteLength) {
     const id = text(off, 4);
     const size = view.getUint32(off + 4, true);
+    const body = off + 8;
     if (id === 'fmt ') {
+      let audioFormat = view.getUint16(body + 0, true);
+      // WAVE_FORMAT_EXTENSIBLE (0xFFFE): real format is the SubFormat GUID tag
+      if (audioFormat === 0xfffe && body + 26 <= view.byteLength) {
+        audioFormat = view.getUint16(body + 24, true);
+      }
       fmt = {
-        audioFormat: view.getUint16(off + 8, true),
-        channels: view.getUint16(off + 10, true),
-        sampleRate: view.getUint32(off + 12, true),
-        bitsPerSample: view.getUint16(off + 22, true),
+        audioFormat,
+        channels: Math.max(1, view.getUint16(body + 2, true)),
+        sampleRate: view.getUint32(body + 4, true),
+        bitsPerSample: view.getUint16(body + 14, true),
       };
-    } else if (id === 'data') { dataOff = off + 8; dataLen = size; break; }
+    } else if (id === 'ds64' && body + 16 <= view.byteLength) {
+      // RF64: 64-bit riff size, then 64-bit data size
+      ds64DataLen = Number(view.getBigUint64(body + 8, true));
+    } else if (id === 'data') {
+      dataOff = body;
+      dataLen = ds64DataLen !== null && ds64DataLen > 0 ? ds64DataLen : size;
+      break;
+    }
+    if (size === 0xffffffff) break; // RF64 placeholder size; next chunk unknown
     off += 8 + size + (size % 2);
   }
   if (!fmt || dataOff < 0) throw new Error('Malformed WAV');
+  if (!fmt.sampleRate) throw new Error('WAV has no sample rate');
+  // clamp to bytes actually present (declared sizes can lie on RF64/truncated files)
+  dataLen = Math.min(dataLen, view.byteLength - dataOff);
   const bytesPer = fmt.bitsPerSample / 8;
   const frameBytes = bytesPer * fmt.channels;
+  if (!frameBytes) throw new Error('Unsupported WAV layout (bad bits/channels)');
   const nFrames = Math.floor(dataLen / frameBytes);
   const out = new Float32Array(nFrames);
   if (fmt.audioFormat === 1) { // PCM int
+    const bits = fmt.bitsPerSample;
     for (let i = 0; i < nFrames; i++) {
       const o = dataOff + i * frameBytes;
-      if (fmt.bitsPerSample === 16) out[i] = view.getInt16(o, true);
-      else if (fmt.bitsPerSample === 32) out[i] = view.getInt32(o, true) / 65536;
-      else if (fmt.bitsPerSample === 8) out[i] = (view.getUint8(o) - 128) * 256;
-      else if (fmt.bitsPerSample === 24) {
+      if (bits === 16) out[i] = view.getInt16(o, true);
+      else if (bits === 32) out[i] = view.getInt32(o, true) / 65536;
+      else if (bits === 8) out[i] = (view.getUint8(o) - 128) * 256;
+      else if (bits === 24) {
         const v = view.getUint8(o) | (view.getUint8(o + 1) << 8) | (view.getUint8(o + 2) << 16);
         out[i] = ((v & 0x800000) ? v - 0x1000000 : v) / 256;
-      }
+      } else throw new Error(`Unsupported PCM bit depth ${bits}`);
     }
   } else if (fmt.audioFormat === 3) { // IEEE float
+    const bits = fmt.bitsPerSample;
     for (let i = 0; i < nFrames; i++) {
       const o = dataOff + i * frameBytes;
-      out[i] = fmt.bitsPerSample === 32 ? view.getFloat32(o, true) * 32768 : view.getFloat16 ? view.getFloat16(o, true) * 32768 : 0;
+      if (bits === 32) out[i] = view.getFloat32(o, true) * 32768;
+      else if (bits === 64) out[i] = view.getFloat64(o, true) * 32768;
+      else if (bits === 16 && view.getFloat16) out[i] = view.getFloat16(o, true) * 32768;
+      else throw new Error(`Unsupported float bit depth ${bits}`);
     }
   } else throw new Error('Unsupported WAV format ' + fmt.audioFormat);
-  return { samples: out, sampleRate: fmt.sampleRate };
+  return { samples: out, sampleRate: fmt.sampleRate, channels: fmt.channels };
 }
 
 export function parseRaw(buf, kind) {
@@ -82,12 +107,38 @@ export async function decodeRF(samplesIn, sampleRateIn, fmt, opts = {}) {
   let fs = sampleRateIn;
   const overrideMHz = opts.inputFreqMHz ? opts.inputFreqMHz * 1e6 : null;
   if (overrideMHz) fs = overrideMHz;
+  // Sample-rate policy: VHS RF needs real bandwidth (>= ~10 MHz sampling;
+  // 40 MHz is the operating point). Feeding a plain audio WAV (44.1/48 kHz)
+  // must fail with a clear message instead of attempting a ~900x upsample
+  // (which dies with an opaque "Array buffer allocation failed").
+  const MIN_FS = 10e6;
+  const MAX_SAMPLES = 250_000_000;
+  if (!Number.isFinite(fs) || fs <= 0) {
+    throw new Error('Unknown input sample rate — set "Input rate override (MHz)" for raw captures.');
+  }
+  if (fs < MIN_FS) {
+    throw new Error(
+      `Sample rate ${(fs / 1e6).toFixed(3)} MHz is too low for a VHS RF capture ` +
+      `(minimum ~10 MHz, 40 MHz recommended). This file looks like a regular audio WAV — ` +
+      `an RF capture records the ~4 MHz FM carrier directly and must be sampled at 10 MHz or above.`);
+  }
+  if (samples.length > MAX_SAMPLES) {
+    throw new Error(
+      `Capture is very large (${(samples.length / 1e6).toFixed(0)}M samples). ` +
+      `Please trim the file to the section you want to decode (e.g. a few seconds is plenty).`);
+  }
   if (Math.abs(fs - 40e6) > 1000) {
+    const outLenEst = Math.floor(samples.length * 40e6 / fs);
+    if (outLenEst > MAX_SAMPLES) {
+      throw new Error(
+        `Resampling ${(fs / 1e6).toFixed(2)} MHz → 40 MHz would need ${(outLenEst / 1e6).toFixed(0)}M samples. ` +
+        `Please trim the capture first.`);
+    }
     onProgress({ stage: 'resample', frac: 0 });
     samples = resample(samples, fs, 40e6);
     fs = 40e6;
   }
-  samples = Float32Array.from(samples);
+  if (!(samples instanceof Float32Array)) samples = Float32Array.from(samples);
 
   const rfDecode = new VHSRFDecode(fmt, {
     fs,
