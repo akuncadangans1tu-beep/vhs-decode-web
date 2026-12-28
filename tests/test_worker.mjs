@@ -15,7 +15,7 @@ await import(${JSON.stringify(new URL('../worker.js', import.meta.url).href)});
 const w = new Worker(workerCode, { eval: true, type: 'module' });
 let pending = null;
 w.on('message', (m) => {
-  if (m.type === 'progress') return;
+  if (m.type === 'progress' || m.type === 'ready') return;
   if (pending) { const p = pending; pending = null; p(m); }
 });
 const call = (msg, transfer) => new Promise((res) => { pending = res; w.postMessage(msg, transfer); });

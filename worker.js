@@ -89,3 +89,8 @@ self.onmessage = async (e) => {
     self.postMessage({ type: 'error', message: String((err && err.message) || err) });
   }
 };
+
+// Signal that imports loaded and the handler is registered. The main
+// thread waits for this (with a timeout) so a browser that cannot run
+// module workers falls back to the main thread instead of hanging.
+self.postMessage({ type: 'ready' });
